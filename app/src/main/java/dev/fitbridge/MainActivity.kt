@@ -36,7 +36,10 @@ import dev.fitbridge.protocol.SaMessages
 import dev.fitbridge.session.BandMessages
 import dev.fitbridge.session.HealthChunkReceiver
 import dev.fitbridge.session.HealthMessages
+import dev.fitbridge.session.HealthPackets
 import dev.fitbridge.session.PedometerIntervals
+import dev.fitbridge.session.Sleep
+import dev.fitbridge.session.Vitals
 import dev.fitbridge.session.Services
 
 class MainActivity : ComponentActivity() {
@@ -65,6 +68,8 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
     var charging by remember { mutableStateOf(0) }
     var firmware by remember { mutableStateOf<String?>(null) }
     var steps by remember { mutableStateOf<Int?>(null) }
+    var heartRate by remember { mutableStateOf<Int?>(null) }
+    var sleepMinutes by remember { mutableStateOf<Int?>(null) }
     var peerInfo by remember { mutableStateOf<BandTransport.PeerInfo?>(null) }
     var connected by remember { mutableStateOf(false) }
 
@@ -74,18 +79,36 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
 
     val chunkReceiver = remember {
         HealthChunkReceiver { complete ->
-            append("Health payload complete: ${complete.size} bytes")
-            val records = PedometerIntervals.parse(complete)
-            if (records.isNotEmpty()) {
-                val today = java.util.Calendar.getInstance().apply {
-                    set(java.util.Calendar.HOUR_OF_DAY, 0)
-                    set(java.util.Calendar.MINUTE, 0)
-                    set(java.util.Calendar.SECOND, 0)
-                    set(java.util.Calendar.MILLISECOND, 0)
-                }.timeInMillis
-                val total = records.filter { it.startMillis >= today }.sumOf { it.steps }
-                steps = total
-                append("Pedometer records: ${records.size}, steps today: $total")
+            // Each chunk carries one health packet; dispatch by its type.
+            val type = HealthPackets.typeOf(complete)
+            append("Health payload complete: ${complete.size} bytes, type $type")
+            when (type) {
+                HealthPackets.TYPE_PEDOMETER -> {
+                    val records = PedometerIntervals.parse(complete)
+                    if (records.isNotEmpty()) {
+                        val today = java.util.Calendar.getInstance().apply {
+                            set(java.util.Calendar.HOUR_OF_DAY, 0)
+                            set(java.util.Calendar.MINUTE, 0)
+                            set(java.util.Calendar.SECOND, 0)
+                            set(java.util.Calendar.MILLISECOND, 0)
+                        }.timeInMillis
+                        val total = records.filter { it.startMillis >= today }.sumOf { it.steps }
+                        steps = total
+                        append("Pedometer records: ${records.size}, steps today: $total")
+                    }
+                }
+                HealthPackets.TYPE_HEART_RATE -> {
+                    val samples = Vitals.parseHeartRate(complete)
+                    if (samples.isNotEmpty()) {
+                        heartRate = samples.maxOf { it.value }
+                        append("Heart rate samples: ${samples.size}, latest ${samples.last().value}")
+                    }
+                }
+                HealthPackets.TYPE_SLEEP -> {
+                    val minutes = Sleep.parseMinutes(complete)
+                    sleepMinutes = minutes
+                    append("Sleep: $minutes minutes")
+                }
             }
         }
     }
@@ -130,12 +153,27 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                                     transport.send(Services.SETTINGS, BandMessages.batteryRequest())
                                     // Open the health session: the host probe asks
                                     // the band for its health capabilities.
-                                    Handler(Looper.getMainLooper()).postDelayed({
+                                    var healthSeq = 0
+                                    fun pollHealth() {
+                                        transportRef[0]?.send(Services.HEALTH, HealthMessages.hostProbe())
+                                        healthSeq = (healthSeq + 1) and 0xFFFF
                                         transportRef[0]?.send(
                                             Services.HEALTH,
-                                            HealthMessages.hostProbe(),
+                                            HealthMessages.requestData(healthSeq),
                                         )
-                                    }, 400)
+                                    }
+                                    Handler(Looper.getMainLooper()).postDelayed(
+                                        { pollHealth() },
+                                        400,
+                                    )
+                                    // The band holds batches until asked; poll again
+                                    // periodically while the screen is connected.
+                                    repeat(10) { round ->
+                                        Handler(Looper.getMainLooper()).postDelayed(
+                                            { pollHealth() },
+                                            120_000L * (round + 1),
+                                        )
+                                    }
                                     // Keep the battery reading fresh while connected.
                                     Handler(Looper.getMainLooper()).postDelayed({
                                         transportRef[0]?.send(
@@ -248,6 +286,8 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                     )
                     Text("Firmware: ${firmware ?: "–"}")
                     Text("Steps today: ${steps?.toString() ?: "–"}")
+                    Text("Heart rate: ${heartRate?.let { "$it bpm" } ?: "–"}")
+                    Text("Sleep: ${sleepMinutes?.let { "${it / 60} h ${it % 60} min" } ?: "–"}")
                     Text(
                         "Paired band: ${pairedFit3?.let { "${it.name} (${it.address})" } ?: "none found"}",
                         fontSize = 12.sp,
