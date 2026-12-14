@@ -8,6 +8,7 @@ import java.util.TimeZone
 /** Service (Samsung agent) ids used by the app. */
 object Services {
     const val OOBE = 1
+    const val WATCHFACE = 6
     const val NOTIFICATION = 7
     const val HEALTH = 10
     const val SETTINGS = 11
@@ -64,6 +65,81 @@ object BandMessages {
         out.add(if (is24Hour) 1 else 0)
         return out.toByteArray()
     }
+
+    // ---- Settings (service 11) ----
+
+    /** Read all settings: fixed request id 32, answered by `60 <count> <id value>…`. */
+    fun fullSettingsRequest(): ByteArray = byteArrayOf(0x20)
+
+    data class Settings(val values: Map<Int, Int>) {
+        val brightness get() = values[7]
+        val autoBrightness get() = values[8]
+        val alwaysOnDisplay get() = values[9]
+        val raiseToWake get() = values[10]
+        val touchToWake get() = values[11]
+        val timeoutSeconds get() = values[14]
+        val doublePress get() = values[17]
+        val statusIndicator get() = values[18]
+        val wristRight get() = values[20]
+        val buttonRight get() = values[21]
+    }
+
+    /** Parses the FULL_SETTINGS reply; ids 5, 6, 14..18 are two-byte values. */
+    fun parseFullSettings(payload: ByteArray): Settings? {
+        if (payload.size < 2) return null
+        if ((payload[0].toInt() and 0xFF) != 0x60) return null
+        val count = payload[1].toInt() and 0xFF
+        if (count !in 1..64) return null
+        val values = mutableMapOf<Int, Int>()
+        var i = 2
+        repeat(count) {
+            if (i >= payload.size) return@repeat
+            val id = payload[i].toInt() and 0xFF
+            i++
+            val wide = id in setOf(5, 6, 14, 15, 16, 17, 18)
+            val size = if (wide) 2 else 1
+            if (i + size > payload.size) return Settings(values)
+            values[id] = if (wide) {
+                (payload[i].toInt() and 0xFF) or ((payload[i + 1].toInt() and 0xFF) shl 8)
+            } else {
+                payload[i].toInt() and 0xFF
+            }
+            i += size
+        }
+        return Settings(values)
+    }
+
+    /** Brightness 1..10: `05 07 <v>`. */
+    fun setBrightness(value: Int): ByteArray = byteArrayOf(0x05, 0x07, (value and 0xFF).toByte())
+
+    /** A display toggle, e.g. AOD is id 9: `06 09 00|01`. */
+    fun setDisplayToggle(id: Int, on: Boolean): ByteArray =
+        byteArrayOf(0x06, id.toByte(), if (on) 1 else 0)
+
+    /** Screen timeout in seconds (4, 7, 10, 15, 30): `07 0E <lo> <hi>`. */
+    fun setScreenTimeout(seconds: Int): ByteArray = byteArrayOf(
+        0x07, 0x0E, (seconds and 0xFF).toByte(), ((seconds shr 8) and 0xFF).toByte(),
+    )
+
+    // ---- Watch faces (service 6) ----
+
+    /** Current face: request `02`, reply `42 04 <id> 1D <sampler>`. */
+    fun currentFaceRequest(): ByteArray = byteArrayOf(0x02)
+
+    data class FaceId(val id: Int, val sampler: Int)
+
+    fun parseCurrentFace(payload: ByteArray): FaceId? {
+        if (payload.size != 5) return null
+        if ((payload[0].toInt() and 0xFF) != 0x42) return null
+        if ((payload[1].toInt() and 0xFF) != 4) return null
+        if ((payload[3].toInt() and 0xFF) != 0x1D) return null
+        return FaceId(payload[2].toInt() and 0xFF, payload[4].toInt() and 0xFF)
+    }
+
+    /** Select face: `03 04 <id> 1D <sampler>`. */
+    fun selectFace(face: FaceId): ByteArray = byteArrayOf(
+        0x03, 0x04, face.id.toByte(), 0x1D, face.sampler.toByte(),
+    )
 
     /** Battery level request (service 11, message id 2). */
     fun batteryRequest(): ByteArray =

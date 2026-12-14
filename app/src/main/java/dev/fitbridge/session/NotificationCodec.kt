@@ -1,0 +1,274 @@
+package dev.fitbridge.session
+
+import dev.fitbridge.protocol.SaMessages
+
+/**
+ * Notification agent (SAP service 7): capability exchange, forwarding phone
+ * notifications to the band, and the band's commands back to the phone.
+ */
+object NotificationCodec {
+
+    object Command {
+        const val NEW = 0
+        const val DELETE_FROM_MOBILE = 1
+        const val DELETE_FROM_BAND = 2
+        const val APP_ICON_REQUEST = 3
+        const val SHOW_ON_DEVICE = 4
+        const val NEW_SILENT = 5
+        const val CLEAR_ALL_FROM_MOBILE = 8
+        const val CLEAR_ALL_FROM_BAND = 9
+        const val ACTION = 10
+    }
+
+    /** Fixed request id 13: the band answers with its icon capability. */
+    fun capabilityRequest(): ByteArray = byteArrayOf(0x0D)
+
+    data class Capability(val iconFormat: Int, val sizes: List<Int>)
+
+    /** Parses the band's reply `4D <count> 05 <format> 06 <n> <sizes…>`. */
+    fun parseCapability(payload: ByteArray): Capability? {
+        if (payload.isEmpty()) return null
+        val header = payload[0].toInt() and 0xFF
+        if ((header and 0x3F) != 13) return null
+        var format = 0
+        var sizes = emptyList<Int>()
+        // Byte 1 is the param count; pairs start at index 2.
+        var i = 2
+        while (i < payload.size) {
+            val id = payload[i].toInt() and 0xFF
+            i++
+            when (id) {
+                5 -> {
+                    if (i >= payload.size) return null
+                    format = payload[i].toInt() and 0xFF
+                    i++
+                }
+                6 -> {
+                    if (i >= payload.size) return null
+                    val n = payload[i].toInt() and 0xFF
+                    i++
+                    if (i + n > payload.size) return null
+                    sizes = (0 until n).map { payload[i + it].toInt() and 0xFF }
+                    i += n
+                }
+                // Unknown id: skip one byte and resynchronise, the reply
+                // interleaves ids we do not care about.
+                else -> i++
+            }
+        }
+        return Capability(format, sizes)
+    }
+
+    data class Incoming(
+        val sequence: Int,
+        val title: String,
+        val body: String,
+        val appName: String,
+        val packageName: String,
+        val whenMillis: Long,
+        val category: String? = null,
+        val canReply: Boolean = false,
+        val popup: Boolean = true,
+        val iconUrl: String? = null,
+        val iconNewlyAdded: Boolean = false,
+    )
+
+    /**
+     * Builds the new-notification message:
+     * `80|cmd <count> 00 01 01 <seq LE32> 06 <appId> 02 <millis LE64>
+     *  03 <title> 04 <len16> <body> 0e <appName> 0f 01 10 00 [0c cat] [0d 01]
+     *  [09 <iconUrl>] [13 01] 12 <pkg>`.
+     * Param 1 carries the notification sequence; the app id travels as a
+     * string in param 6. [Incoming.iconUrl] is announced in param 9 so the
+     * band can request the icon back with notification id 3.
+     */
+    fun buildNotification(appId: Int, n: Incoming): ByteArray {
+        val command = if (n.popup) Command.NEW else Command.NEW_SILENT
+        var count = 10
+        if (!n.category.isNullOrBlank()) count++
+        if (n.canReply) count++
+        if (n.iconUrl != null) count++
+        if (n.iconUrl != null && n.iconNewlyAdded) count++
+
+        val out = mutableListOf<Byte>()
+        out.add((0x80 or command).toByte())
+        out.add(count.toByte())
+
+        out.add(0); out.add(1)
+        out.add(1); repeat(4) { out.add((n.sequence shr (8 * it)).toByte()) }
+        out.add(6); out.add(appId.toString().length.toByte())
+        appId.toString().forEach { out.add(it.code.toByte()) }
+        out.add(2); repeat(8) { out.add((n.whenMillis shr (8 * it)).toByte()) }
+        appendString(out, 3, n.title, 60)
+        // Body uses a two-byte little-endian length.
+        val body = truncateUtf8(n.body, 100).toByteArray(Charsets.UTF_8)
+        out.add(4); out.add((body.size and 0xFF).toByte()); out.add(((body.size shr 8) and 0xFF).toByte())
+        body.forEach { out.add(it) }
+        appendString(out, 14, n.appName, 60)
+        out.add(15); out.add(1)
+        out.add(16); out.add(0)
+        if (!n.category.isNullOrBlank()) appendString(out, 12, n.category, 60)
+        if (n.canReply) { out.add(13); out.add(1) }
+        if (n.iconUrl != null) {
+            appendString(out, 9, n.iconUrl, 60)
+            if (n.iconNewlyAdded) { out.add(19); out.add(1) }
+        }
+        appendString(out, 18, n.packageName, 60)
+        return out.toByteArray()
+    }
+
+    private fun appendString(out: MutableList<Byte>, id: Int, value: String, max: Int) {
+        val bytes = truncateUtf8(value, max).toByteArray(Charsets.UTF_8)
+        out.add(id.toByte())
+        out.add(bytes.size.toByte())
+        bytes.forEach { out.add(it) }
+    }
+
+    /** Cuts on a code-point boundary so no UTF-8 sequence is split. */
+    fun truncateUtf8(value: String, maxBytes: Int): String {
+        if (value.toByteArray(Charsets.UTF_8).size <= maxBytes) return value
+        val builder = StringBuilder()
+        var used = 0
+        for (codePoint in value.codePoints()) {
+            val text = String(Character.toChars(codePoint))
+            val size = text.toByteArray(Charsets.UTF_8).size
+            if (used + size > maxBytes) break
+            builder.append(text)
+            used += size
+        }
+        return builder.toString()
+    }
+
+    data class Ack(val sequence: Int, val accepted: Boolean)
+
+    /** Parses `40 01 <seq LE32> 0B <result>`; result 1 means accepted. */
+    fun parseAck(payload: ByteArray): Ack? {
+        if (payload.size != 8) return null
+        if ((payload[0].toInt() and 0xFF) != 0x40) return null
+        if ((payload[1].toInt() and 0xFF) != 1) return null
+        if ((payload[6].toInt() and 0xFF) != 11) return null
+        val sequence = le32(payload, 2)
+        return Ack(sequence, (payload[7].toInt() and 0xFF) == 1)
+    }
+
+    sealed interface BandCommand {
+        data class Delete(val sequence: Int) : BandCommand
+        data object ClearAll : BandCommand
+        data class ShowOnPhone(val sequence: Int) : BandCommand
+        data class Reply(val sequence: Int, val text: String) : BandCommand
+    }
+
+    /** Interprets a band-originated notification message, if it is one. */
+    fun parseBandCommand(payload: ByteArray): BandCommand? {
+        if (payload.isEmpty()) return null
+        val header = payload[0].toInt() and 0xFF
+        if (header and 0x40 != 0) return null // responses only
+        return when (header and 0x3F) {
+            Command.DELETE_FROM_BAND -> sequenceOf(payload)?.let { BandCommand.Delete(it) }
+            Command.CLEAR_ALL_FROM_BAND -> BandCommand.ClearAll
+            Command.SHOW_ON_DEVICE -> sequenceOf(payload)?.let { BandCommand.ShowOnPhone(it) }
+            Command.ACTION -> {
+                val seq = sequenceOf(payload) ?: return null
+                val text = replyText(payload) ?: return null
+                BandCommand.Reply(seq, text)
+            }
+            else -> null
+        }
+    }
+
+    /** The band embeds the sequence as byte 1 followed by a 32-bit LE value. */
+    private fun sequenceOf(payload: ByteArray): Int? {
+        for (i in 1..payload.size - 5) {
+            if ((payload[i].toInt() and 0xFF) == 1) {
+                val value = le32(payload, i + 1)
+                if (value > 0) return value
+            }
+        }
+        return null
+    }
+
+    /** Reply text: param 10, one-byte length, UTF-8. */
+    private fun replyText(payload: ByteArray): String? {
+        val variable = payload[0].toInt() and 0x80 != 0
+        var i = if (variable) 2 else 1
+        while (i + 1 < payload.size) {
+            if ((payload[i].toInt() and 0xFF) == 10) {
+                val length = payload[i + 1].toInt() and 0xFF
+                if (i + 2 + length <= payload.size) {
+                    val text = String(payload, i + 2, length, Charsets.UTF_8)
+                    return text.ifBlank { null }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    /** Chunked icon transfer ack from the band: `3E <version<<3 | result>`. */
+    fun isIconChunkAck(payload: ByteArray): Boolean =
+        payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x3E
+
+    /**
+     * The band asks for an announced icon: header id 3 (request), then
+     * `09 <len> <APP_ICON_id>` and `23 <size>`. Returns the URL and size.
+     */
+    fun parseIconRequest(payload: ByteArray): Pair<String, Int>? {
+        if (payload.size < 2) return null
+        val header = payload[0].toInt() and 0xFF
+        if ((header and 0x3F) != Command.APP_ICON_REQUEST) return null
+        if (header and 0x40 != 0) return null // requests only
+        var url: String? = null
+        var size = 35
+        var i = 1
+        repeat(2) {
+            if (i >= payload.size) return@repeat
+            when (payload[i].toInt() and 0xFF) {
+                9 -> {
+                    i++
+                    if (i < payload.size) {
+                        val length = payload[i].toInt() and 0xFF
+                        i++
+                        if (i + length <= payload.size) {
+                            url = String(payload, i, length, Charsets.UTF_8)
+                            i += length
+                        }
+                    }
+                }
+                35 -> {
+                    i++
+                    if (i < payload.size) size = payload[i].toInt() and 0xFF
+                }
+            }
+        }
+        return url?.takeIf { it.startsWith("APP_ICON_") && size in 16..112 }?.let { it to size }
+    }
+
+    /** Reply to an icon request: `43 09 <url> 07 <len32> <raw> 23 <size LE32>`. */
+    fun iconResponse(url: String, rawImage: ByteArray, size: Int): ByteArray {
+        val out = mutableListOf<Byte>()
+        out.add((0x40 or Command.APP_ICON_REQUEST).toByte())
+        val urlBytes = url.toByteArray(Charsets.UTF_8)
+        out.add(9); out.add(urlBytes.size.toByte()); urlBytes.forEach { out.add(it) }
+        out.add(7)
+        repeat(4) { out.add((rawImage.size shr (8 * it)).toByte()) }
+        rawImage.forEach { out.add(it) }
+        out.add(35)
+        repeat(4) { out.add((size shr (8 * it)).toByte()) }
+        return out.toByteArray()
+    }
+
+    /** Phone tells the band a notification was dismissed: `01 01 <seq LE32>`. */    fun deleteFromMobile(sequence: Int): ByteArray = byteArrayOf(
+        0x01, 0x01,
+        (sequence and 0xFF).toByte(), ((sequence shr 8) and 0xFF).toByte(),
+        ((sequence shr 16) and 0xFF).toByte(), ((sequence shr 24) and 0xFF).toByte(),
+    )
+
+    /** Phone clears all notifications on the band: `08`. */
+    fun clearAllFromMobile(): ByteArray = byteArrayOf(0x08)
+
+    private fun le32(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+}
