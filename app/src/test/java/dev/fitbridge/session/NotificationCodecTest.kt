@@ -164,50 +164,43 @@ class NotificationCodecTest {
         // 52px RGBA is 10816 bytes; the response adds 22, so 10838 in total.
         val data = ByteArray(10838) { (it % 251).toByte() }
         val chunker = NotificationCodec.IconChunker()
-        val first = requireNotNull(chunker.start(data))
-        assertEquals(0x3F, first[0].toInt() and 0xFF)
-        assertEquals(0, first[1].toInt() and 0x03) // first
-        assertEquals(0, le32(first, 2))
-        assertEquals(974, first.size - 6)
+        val chunks = requireNotNull(chunker.start(data))
         assertTrue(chunker.active)
 
         // 10838 = 11 * 974 + 124: eleven full chunks and a short last one.
-        val chunks = mutableListOf(first)
-        var ackCount = 0
-        while (true) {
-            val version = (chunks.last()[1].toInt() and 0xFF) ushr 3
-            val result = chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 1).toByte()))
-            if (result is NotificationCodec.IconChunker.AckResult.Next) {
-                chunks.add(result.chunk)
-                ackCount++
-            } else {
-                assertEquals(NotificationCodec.IconChunker.AckResult.Done, result)
-                break
-            }
-        }
         assertEquals(12, chunks.size)
-        assertEquals(11, ackCount)
-        assertEquals(124, chunks.last().size - 6)
+        assertEquals(0x3F, chunks[0][0].toInt() and 0xFF)
+        assertEquals(0, chunks[0][1].toInt() and 0x03) // first
         assertEquals(2, chunks.last()[1].toInt() and 0x03) // last
+        assertEquals(974, chunks[0].size - 6)
+        assertEquals(124, chunks.last().size - 6)
         chunks.forEachIndexed { index, chunk ->
             assertEquals(index, le32(chunk, 2))
             if (index in 1 until chunks.lastIndex) assertEquals(1, chunk[1].toInt() and 0x03)
         }
+        // All chunks share one version.
+        assertEquals(1, chunks.map { (it[1].toInt() and 0xFF) ushr 3 }.distinct().size)
         assertArrayEquals(data, chunks.flatMap { it.drop(6).toList() }.toByteArray())
+
+        val version = (chunks[0][1].toInt() and 0xFF) ushr 3
+        assertEquals(
+            NotificationCodec.IconChunker.AckResult.Done,
+            chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 1).toByte())),
+        )
         assertFalse(chunker.active)
     }
 
     @Test
-    fun iconChunkerAdvancesOnlyOnMatchingAck() {
+    fun iconChunkerIgnoresStaleAckAndReportsFailure() {
         val data = ByteArray(2000) { it.toByte() }
         val chunker = NotificationCodec.IconChunker()
-        val first = requireNotNull(chunker.start(data))
-        val version = (first[1].toInt() and 0xFF) ushr 3
-        // Stale version and a failed result neither advance nor send.
+        val chunks = requireNotNull(chunker.start(data))
+        val version = (chunks[0][1].toInt() and 0xFF) ushr 3
+        // Stale version is ignored and keeps the job alive.
         val stale = byteArrayOf(0x3E, (((version + 1) and 0x1F) shl 3 or 1).toByte())
         assertEquals(NotificationCodec.IconChunker.AckResult.Ignored, chunker.acknowledge(stale))
-        val second = chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 1).toByte()))
-        assertTrue(second is NotificationCodec.IconChunker.AckResult.Next)
+        assertTrue(chunker.active)
+        // A zero result is a rejection from the band.
         val rejected = chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 0).toByte()))
         assertEquals(NotificationCodec.IconChunker.AckResult.Failed(0), rejected)
         assertFalse(chunker.active)

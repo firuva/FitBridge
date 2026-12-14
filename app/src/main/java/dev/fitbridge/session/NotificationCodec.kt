@@ -265,102 +265,91 @@ object NotificationCodec {
      * One icon transfer at a time, split into `3F` chunks of at most
      * [maxPacket] bytes:
      * `3F <version<<3 | flag> <chunkNumber LE32> <data>`, flag 0 = first,
-     * 1 = middle, 2 = last. The band acks every chunk with
-     * `3E <version<<3 | result>` (result 0 = failure) and only then may the
-     * next chunk be written.
+     * 1 = middle, 2 = last. The whole batch is written back to back and the
+     * band acks it once with `3E <version<<3 | result>` (result 0 = failure).
+     * Per-chunk acks never arrive, so the batch is the unit of progress.
      */
     class IconChunker(private val maxPacket: Int = 980) {
 
         sealed interface AckResult {
-            /** The ack was accepted and [chunk] is the next chunk to send. */
-            data class Next(val chunk: ByteArray) : AckResult
-            /** The ack was accepted and the whole payload has been sent. */
+            /** The ack was accepted: the batch was delivered. */
             data object Done : AckResult
             /** The band rejected the transfer. */
             data class Failed(val result: Int) : AckResult
-            /** Not an ack for the job in flight (or no job): do nothing. */
+            /** Not an ack for the batch in flight (or no job): do nothing. */
             data object Ignored : AckResult
         }
 
         /** Header size of a `3F` chunk: id, flag byte and chunk number. */
         private val headerSize = 6
 
-        private var payload: ByteArray? = null
-        private var offset = 0
-        private var number = 0
+        private var batch: List<ByteArray>? = null
         private var version = -1
 
-        val active: Boolean get() = payload != null
+        val active: Boolean get() = batch != null
 
         init {
             require(maxPacket > headerSize) { "packet too small" }
         }
 
         /**
-         * Starts a job and returns its first chunk, or null when one is
-         * already running or [data] fits in a single packet.
+         * Starts a job and returns all its chunks (flag 0 first, 2 last), or
+         * null when one is already running or [data] fits in a single packet.
          */
-        fun start(data: ByteArray): ByteArray? {
-            if (payload != null) return null
+        fun start(data: ByteArray): List<ByteArray>? {
+            if (batch != null) return null
             if (data.size <= maxPacket) return null
-            payload = data.copyOf()
-            offset = 0
-            number = 0
             version = (version + 1) and 0x1F
-            return nextChunk()
+            val capacity = maxPacket - headerSize
+            val chunks = mutableListOf<ByteArray>()
+            var offset = 0
+            var number = 0
+            while (offset < data.size) {
+                val count = minOf(capacity, data.size - offset)
+                val flag = when {
+                    number == 0 -> 0
+                    offset + count == data.size -> 2
+                    else -> 1
+                }
+                val chunk = ByteArray(headerSize + count)
+                chunk[0] = 0x3F
+                chunk[1] = ((version shl 3) or flag).toByte()
+                chunk[2] = number.toByte()
+                chunk[3] = (number ushr 8).toByte()
+                chunk[4] = (number ushr 16).toByte()
+                chunk[5] = (number ushr 24).toByte()
+                data.copyInto(chunk, headerSize, offset, offset + count)
+                chunks += chunk
+                offset += count
+                number++
+            }
+            batch = chunks
+            return chunks
         }
 
-        /** Handles a band ack and returns what to do next. */
+        /** Handles the band ack for the batch in flight. */
         fun acknowledge(message: ByteArray): AckResult {
-            val data = payload ?: return AckResult.Ignored
+            if (batch == null) return AckResult.Ignored
             if (message.size < 2 || (message[0].toInt() and 0xFF) != 0x3E) {
                 return AckResult.Ignored
             }
             val flag = message[1].toInt() and 0xFF
             if ((flag ushr 3) != version) return AckResult.Ignored // stale ack
+            batch = null
             val result = flag and 0x07
-            if (result == 0) {
-                payload = null
-                return AckResult.Failed(result)
-            }
-            if (offset >= data.size) {
-                payload = null
-                return AckResult.Done
-            }
-            return AckResult.Next(nextChunk())
+            return if (result == 0) AckResult.Failed(result) else AckResult.Done
         }
 
         /** Drops the job after a missing ack. Returns true if one was running. */
         fun timeout(): Boolean {
-            if (payload == null) return false
-            payload = null
+            if (batch == null) return false
+            batch = null
             return true
         }
 
         /** Forgets the job, e.g. when the band disconnects. */
         fun reset() {
-            payload = null
-        }
-
-        private fun nextChunk(): ByteArray {
-            val data = payload!!
-            val count = minOf(maxPacket - headerSize, data.size - offset)
-            val flag = when {
-                number == 0 -> 0
-                offset + count == data.size -> 2
-                else -> 1
-            }
-            val chunk = ByteArray(headerSize + count)
-            chunk[0] = 0x3F
-            chunk[1] = ((version shl 3) or flag).toByte()
-            chunk[2] = number.toByte()
-            chunk[3] = (number ushr 8).toByte()
-            chunk[4] = (number ushr 16).toByte()
-            chunk[5] = (number ushr 24).toByte()
-            data.copyInto(chunk, headerSize, offset, offset + count)
-            offset += count
-            number++
-            return chunk
+            batch = null
         }
     }
 

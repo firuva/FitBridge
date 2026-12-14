@@ -190,14 +190,14 @@ class BandSession(private val context: Context) {
             append("Иконка $url: ${raw.size} байт (${size}px)")
             return
         }
-        // Long icons travel as 3F chunks, each one after the band's 3E ack.
-        val first = iconChunker.start(response)
-        if (first == null) {
+        // Long icons travel as one 3F batch; the band acks the batch with 3E.
+        val batch = iconChunker.start(response)
+        if (batch == null) {
             append("Иконка $url: предыдущая передача ещё идёт")
             return
         }
-        sendIconChunk(t, first)
-        append("Иконка $url: ${response.size} байт частями")
+        sendIconBatch(t, batch)
+        append("Иконка $url: ${response.size} байт частями (${batch.size} кадров)")
     }
 
     /** Scales the icon and reads it as ARGB pixels for the pure encoder. */
@@ -208,9 +208,9 @@ class BandSession(private val context: Context) {
         return pixels
     }
 
-    private fun sendIconChunk(t: BandTransport, chunk: ByteArray) {
+    private fun sendIconBatch(t: BandTransport, batch: List<ByteArray>) {
         iconGeneration++
-        t.send(Services.NOTIFICATION, chunk)
+        batch.forEach { t.send(Services.NOTIFICATION, it) }
         scheduleIconTimeout(iconGeneration)
     }
 
@@ -227,7 +227,6 @@ class BandSession(private val context: Context) {
 
     private fun onIconAck(t: BandTransport, payload: ByteArray) {
         when (val result = iconChunker.acknowledge(payload)) {
-            is NotificationCodec.IconChunker.AckResult.Next -> sendIconChunk(t, result.chunk)
             NotificationCodec.IconChunker.AckResult.Done -> {
                 iconGeneration++
                 append("Иконка: передана на часы")
