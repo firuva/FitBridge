@@ -94,6 +94,97 @@ object HealthMessages {
         ((sequence shr 8) and 0xFF).toByte(), 0x04, 0x02, 0x01, 0x01,
     )
 
+    /** Record-less success for a band REQUEST_DATA: `43 E0 <seq LE> 04 02 01 01`. */
+    fun requestDataReply(sequence: Int): ByteArray = byteArrayOf(
+        0x43, 0xE0.toByte(), (sequence and 0xFF).toByte(),
+        ((sequence shr 8) and 0xFF).toByte(), 0x04, 0x02, 0x01, 0x01,
+    )
+
+    /** Seconds from 2000-01-01, the epoch used by the band's health records. */
+    private const val EPOCH_2000_SECONDS = 631_152_000L
+
+    /** Time cursor for REQUEST_DATA: seconds since 2000-01-01. */
+    fun timeCursor(nowMillis: Long = System.currentTimeMillis()): Int {
+        val seconds = nowMillis / 1000 - EPOCH_2000_SECONDS
+        return seconds.coerceIn(0, 0xFFFFFFFFL).toInt()
+    }
+
+    /**
+     * REQUEST_DATA for a full exchange:
+     * `03 E0 <seq LE> 05 <len 25> <device info> 04 00 05 00 06 <end LE> 07 01`.
+     * A zero cursor asks for everything the band still holds.
+     */
+    fun requestData(sequence: Int, end: Int = 0): ByteArray = byteArrayOf(
+        0x03, 0xE0.toByte(), (sequence and 0xFF).toByte(),
+        ((sequence shr 8) and 0xFF).toByte(),
+        0x05, 0x19.toByte(), 0x01, 0x00, 0x02, 0x00, 0x00, 0x03, 0x04, 0x33,
+        0x04, 0x00, 0x00, 0x00, 0x00,
+        0x05, 0x00, 0x00, 0x00, 0x00,
+        0x06, (end and 0xFF).toByte(), ((end shr 8) and 0xFF).toByte(),
+        ((end shr 16) and 0xFF).toByte(), ((end shr 24) and 0xFF).toByte(),
+        0x07, 0x01,
+    )
+
+    /** Wire data type ids carried in the health payloads. */
+    object DataType {
+        const val STEPS = 7
+        const val HEART_RATE = 10
+        const val SLEEP = 16
+        const val SLEEP_STAGE = 17
+        const val STRESS = 19
+        const val CALORIES = 23
+        const val SPO2 = 112
+        const val ACTIVITY_DAY_SUMMARY = 126
+        const val FLOORS = 141
+        const val PEDOMETER_DAY_SUMMARY = 147
+    }
+
+    /** Field ids inside a PedometerDaySummary record. */
+    object PedometerField {
+        const val STEPS = 18
+        const val WALK_STEPS = 19
+        const val RUN_STEPS = 20
+        const val CALORIES = 22
+        const val DISTANCE = 23
+        const val ACTIVE_TIME = 25
+    }
+
+    data class PedometerSummary(
+        val steps: Int,
+        val calories: Int,
+        val distance: Int,
+    )
+
+    /**
+     * Decodes a PedometerDaySummary (type 147) message. Records are
+     * length-prefixed field groups (id, 4-byte length, value), so the scan
+     * walks the buffer and keeps the first values it sees.
+     */
+    fun parsePedometerSummary(payload: ByteArray): PedometerSummary? {
+        var steps: Int? = null
+        var calories: Int? = null
+        var distance: Int? = null
+        var i = 0
+        while (i + 5 < payload.size) {
+            val id = payload[i].toInt() and 0xFF
+            val length = (payload[i + 1].toInt() and 0xFF) or
+                ((payload[i + 2].toInt() and 0xFF) shl 8) or
+                ((payload[i + 3].toInt() and 0xFF) shl 16) or
+                ((payload[i + 4].toInt() and 0xFF) shl 24)
+            if (length < 0 || i + 5 + length > payload.size) break
+            val value = payload.copyOfRange(i + 5, i + 5 + length)
+            val le = value.foldIndexed(0) { k, acc, b -> acc or ((b.toInt() and 0xFF) shl (8 * k)) }
+            when (id) {
+                PedometerField.STEPS -> if (steps == null) steps = le
+                PedometerField.CALORIES -> if (calories == null) calories = le
+                PedometerField.DISTANCE -> if (distance == null) distance = le
+            }
+            i += 5 + length
+        }
+        val s = steps ?: return null
+        return PedometerSummary(s, calories ?: 0, distance ?: 0)
+    }
+
     /** Sequence carried in an incoming message's E0 param, if any. */
     fun sequenceOf(payload: ByteArray): Int? {
         val params = SaMessages.decode(

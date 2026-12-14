@@ -32,7 +32,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.fitbridge.ble.BandTransport
 import dev.fitbridge.ble.BlePermissions
+import dev.fitbridge.protocol.SaMessages
 import dev.fitbridge.session.BandMessages
+import dev.fitbridge.session.HealthChunkReceiver
+import dev.fitbridge.session.HealthMessages
+import dev.fitbridge.session.PedometerIntervals
 import dev.fitbridge.session.Services
 
 class MainActivity : ComponentActivity() {
@@ -60,11 +64,30 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
     var battery by remember { mutableStateOf<Int?>(null) }
     var charging by remember { mutableStateOf(0) }
     var firmware by remember { mutableStateOf<String?>(null) }
+    var steps by remember { mutableStateOf<Int?>(null) }
     var peerInfo by remember { mutableStateOf<BandTransport.PeerInfo?>(null) }
     var connected by remember { mutableStateOf(false) }
 
     fun append(line: String) {
         log = (log + line).takeLast(200)
+    }
+
+    val chunkReceiver = remember {
+        HealthChunkReceiver { complete ->
+            append("Health payload complete: ${complete.size} bytes")
+            val records = PedometerIntervals.parse(complete)
+            if (records.isNotEmpty()) {
+                val today = java.util.Calendar.getInstance().apply {
+                    set(java.util.Calendar.HOUR_OF_DAY, 0)
+                    set(java.util.Calendar.MINUTE, 0)
+                    set(java.util.Calendar.SECOND, 0)
+                    set(java.util.Calendar.MILLISECOND, 0)
+                }.timeInMillis
+                val total = records.filter { it.startMillis >= today }.sumOf { it.steps }
+                steps = total
+                append("Pedometer records: ${records.size}, steps today: $total")
+            }
+        }
     }
 
     val transportRef = remember { arrayOfNulls<BandTransport>(1) }
@@ -105,6 +128,14 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                                 0x44 -> {
                                     append("Setup complete")
                                     transport.send(Services.SETTINGS, BandMessages.batteryRequest())
+                                    // Open the health session: the host probe asks
+                                    // the band for its health capabilities.
+                                    Handler(Looper.getMainLooper()).postDelayed({
+                                        transportRef[0]?.send(
+                                            Services.HEALTH,
+                                            HealthMessages.hostProbe(),
+                                        )
+                                    }, 400)
                                     // Keep the battery reading fresh while connected.
                                     Handler(Looper.getMainLooper()).postDelayed({
                                         transportRef[0]?.send(
@@ -120,6 +151,56 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                                 battery = it.percent
                                 charging = it.charging
                                 status = "Battery ${it.percent}%"
+                            }
+                        }
+                        Services.HEALTH -> {
+                            if (chunkReceiver.isChunk(payload)) {
+                                chunkReceiver.push(payload)?.let { ack ->
+                                    transport.send(Services.HEALTH, ack)
+                                }
+                                return
+                            }
+                            val header = payload.firstOrNull()?.toInt()?.and(0xFF) ?: return
+                            val id = SaMessages.messageId(header)
+                            val sequence = HealthMessages.sequenceOf(payload) ?: 0
+                            when (id) {
+                                HealthMessages.Command.SYNC_DATA -> {
+                                    // Store first, then confirm the batch.
+                                    HealthMessages.parsePedometerSummary(payload)?.let { s ->
+                                        steps = s.steps
+                                        append("Steps today: ${s.steps}")
+                                    }
+                                    transport.send(
+                                        Services.HEALTH,
+                                        HealthMessages.syncDataAck(sequence),
+                                    )
+                                }
+                                HealthMessages.Command.REQUEST_DATA -> {
+                                    transport.send(
+                                        Services.HEALTH,
+                                        HealthMessages.requestDataReply(sequence),
+                                    )
+                                }
+                                HealthMessages.Command.WEARABLE_REQUEST_CAPABILITY -> {
+                                    transport.send(
+                                        Services.HEALTH,
+                                        HealthMessages.wearableCapabilityReply(sequence),
+                                    )
+                                }
+                                HealthMessages.Command.GM_REQUEST_CAPABILITY -> {
+                                    transport.send(
+                                        Services.HEALTH,
+                                        HealthMessages.gmCapabilityReply(sequence, 0x0433),
+                                    )
+                                }
+                                HealthMessages.Command.CHECK_STATUS -> {
+                                    transport.send(
+                                        Services.HEALTH,
+                                        SaMessages.builder(SaMessages.variableResponse(id))
+                                            .short(HealthMessages.Param.SEQ, sequence)
+                                            .build(),
+                                    )
+                                }
                             }
                         }
                     }
@@ -166,6 +247,7 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                             if (charging > 0) " (charging)" else "",
                     )
                     Text("Firmware: ${firmware ?: "–"}")
+                    Text("Steps today: ${steps?.toString() ?: "–"}")
                     Text(
                         "Paired band: ${pairedFit3?.let { "${it.name} (${it.address})" } ?: "none found"}",
                         fontSize = 12.sp,
