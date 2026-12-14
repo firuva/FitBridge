@@ -1,0 +1,263 @@
+package dev.fitbridge.ble
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothStatusCodes
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import dev.fitbridge.protocol.SapFraming
+import java.util.LinkedList
+import java.util.UUID
+
+/**
+ * Own implementation of the Galaxy Fit 3 transport: connects over BLE, finds
+ * the Samsung Accessory service, performs the capability handshake and moves
+ * framed messages in both directions.
+ */
+class BandTransport(
+    private val context: Context,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onReady(transportMtu: Int)
+        fun onMessage(service: Int, payload: ByteArray)
+        fun onLog(line: String)
+        fun onDisconnected()
+    }
+
+    companion object {
+        val SERVICE: UUID = UUID.fromString("00001a1a-0000-1000-8000-00805f9b34fb")
+        val NOTIFY: UUID = UUID.fromString("797ae4e9-2e58-4fe8-b48d-b5c79599fb9b")
+        val WRITE: UUID = UUID.fromString("63e30bad-4206-4596-839f-e47cbf7a4b5d")
+        val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        /** Pause between writes when the band does not acknowledge them. */
+        private const val WRITE_INTERVAL_MS = 250L
+
+        /** Smallest useful ATT MTU: the capability reply alone is 105 bytes. */
+        private const val MIN_ATT_MTU = 108
+    }
+
+    private val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val handler = Handler(Looper.getMainLooper())
+    private val writeQueue = LinkedList<ByteArray>()
+
+    private var gatt: BluetoothGatt? = null
+    private var writeChar: BluetoothGattCharacteristic? = null
+    private var transportMtu = 500
+    private var ready = false
+    private var writeInFlight = false
+    private var acknowledgedWrites = false
+
+    // Incoming message reassembly (one message at a time).
+    private var incomingService = -1
+    private var incoming = mutableListOf<Byte>()
+
+    @SuppressLint("MissingPermission")
+    fun connect(address: String) {
+        val device: BluetoothDevice = manager.adapter.getRemoteDevice(address)
+        listener.onLog("Connecting to $address")
+        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun disconnect() {
+        ready = false
+        writeQueue.clear()
+        gatt?.disconnect()
+        gatt?.close()
+        gatt = null
+    }
+
+    /** Sends a message, fragmenting it when it does not fit in one write. */
+    fun send(service: Int, message: ByteArray) {
+        if (!ready) {
+            listener.onLog("Not ready, dropping message for service $service")
+            return
+        }
+        val frames = SapFraming.fragment(service, message, transportMtu)
+        synchronized(writeQueue) {
+            frames.forEach { writeQueue.add(it) }
+        }
+        handler.post { drainQueue() }
+    }
+
+    private val callback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothGatt.STATE_CONNECTED) {
+                listener.onLog("Connected, requesting MTU")
+                g.requestMtu(517)
+            } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                ready = false
+                listener.onDisconnected()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            listener.onLog("MTU changed: $mtu (status $status)")
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu < MIN_ATT_MTU) {
+                listener.onLog("ATT MTU too small ($mtu < $MIN_ATT_MTU)")
+                return
+            }
+            g.discoverServices()
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                listener.onLog("Service discovery failed: $status")
+                return
+            }
+            val service = g.getService(SERVICE)
+            if (service == null) {
+                listener.onLog("Samsung Accessory service 1A1A not found")
+                return
+            }
+            writeChar = service.getCharacteristic(WRITE)
+            val notify = service.getCharacteristic(NOTIFY)
+            if (writeChar == null || notify == null) {
+                listener.onLog("Required characteristics missing")
+                return
+            }
+            acknowledgedWrites = writeChar!!.properties and
+                BluetoothGattCharacteristic.PROPERTY_WRITE != 0
+            g.setCharacteristicNotification(notify, true)
+            val descriptor = notify.getDescriptor(CCCD)
+            if (descriptor != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    run {
+                        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        g.writeDescriptor(descriptor)
+                    }
+                }
+            }
+            listener.onLog("Subscribed to notifications, waiting for capability request")
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            handleIncoming(value)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            @Suppress("DEPRECATION")
+            val value = characteristic.value ?: return
+            handleIncoming(value)
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            writeInFlight = false
+            // Acknowledged writes advance on the ack; unacknowledged ones need
+            // a fixed pace so the band is not flooded.
+            val delay = if (acknowledgedWrites) 0L else WRITE_INTERVAL_MS
+            handler.postDelayed({ drainQueue() }, delay)
+        }
+    }
+
+    private fun handleIncoming(frame: ByteArray) {
+        if (!ready) {
+            // Handshake: the band sends a raw 105-byte capability request
+            // (byte 0 = 104, byte 1 = 0x14), not a framed message.
+            if (frame.size == 105 && (frame[0].toInt() and 0xFF) == 104 &&
+                (frame[1].toInt() and 0xFF) == 0x14
+            ) {
+                val mtu = ((frame[0x2c].toInt() and 0xFF) shl 8) or (frame[0x2d].toInt() and 0xFF)
+                if (mtu in 15..500) transportMtu = mtu
+                val reply = frame.copyOf()
+                reply[1] = 0x15
+                listener.onLog("Capability request received, transport MTU $transportMtu")
+                synchronized(writeQueue) { writeQueue.add(reply) }
+                handler.post { drainQueue() }
+                ready = true
+                listener.onReady(transportMtu)
+            } else {
+                listener.onLog("Unexpected pre-handshake data: ${frame.size} bytes")
+            }
+            return
+        }
+
+        val parsed = runCatching { SapFraming.parse(frame, transportMtu) }.getOrElse {
+            listener.onLog("Bad frame: ${it.message}")
+            return
+        }
+        when (parsed.kind) {
+            SapFraming.KIND_SINGLE -> listener.onMessage(parsed.service ?: return, parsed.payload)
+            SapFraming.KIND_FIRST -> {
+                incomingService = parsed.service ?: -1
+                incoming = parsed.payload.toMutableList()
+            }
+            SapFraming.KIND_CONTINUE ->
+                if (incomingService >= 0) incoming.addAll(parsed.payload.toList())
+            SapFraming.KIND_LAST -> {
+                if (incomingService >= 0) {
+                    incoming.addAll(parsed.payload.toList())
+                    listener.onMessage(incomingService, incoming.toByteArray())
+                }
+                incomingService = -1
+                incoming = mutableListOf()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun drainQueue() {
+        val g = gatt ?: return
+        val characteristic = writeChar ?: return
+        if (writeInFlight) return
+        val frame = synchronized(writeQueue) { writeQueue.poll() } ?: return
+
+        writeInFlight = true
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val writeType = if (characteristic.properties and
+                BluetoothGattCharacteristic.PROPERTY_WRITE != 0
+            ) {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            }
+            g.writeCharacteristic(characteristic, frame, writeType) ==
+                BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                characteristic.writeType = if (characteristic.properties and
+                    BluetoothGattCharacteristic.PROPERTY_WRITE != 0
+                ) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                }
+                characteristic.value = frame
+                g.writeCharacteristic(characteristic)
+            }
+        }
+        if (!ok) {
+            writeInFlight = false
+            listener.onLog("Write failed")
+        }
+    }
+}
