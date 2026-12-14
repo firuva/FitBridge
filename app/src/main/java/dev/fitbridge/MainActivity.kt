@@ -99,6 +99,13 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                                 0x44 -> {
                                     append("Setup complete")
                                     transport.send(Services.SETTINGS, BandMessages.batteryRequest())
+                                    // Keep the battery reading fresh while connected.
+                                    Handler(Looper.getMainLooper()).postDelayed({
+                                        transportRef[0]?.send(
+                                            Services.SETTINGS,
+                                            BandMessages.batteryRequest(),
+                                        )
+                                    }, 60_000)
                                 }
                             }
                         }

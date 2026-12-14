@@ -60,20 +60,48 @@ class BandTransport(
     private var incomingService = -1
     private var incoming = mutableListOf<Byte>()
 
+    // Reconnect state: deliberate disconnects clear the address.
+    private var lastAddress: String? = null
+    private var reconnectAttempt = 0
+    private var reconnectScheduled = false
+    private var generation = 0
+
     @SuppressLint("MissingPermission")
     fun connect(address: String) {
+        generation++
+        lastAddress = address
         val device: BluetoothDevice = manager.adapter.getRemoteDevice(address)
         listener.onLog("Connecting to $address")
+        gatt?.close()
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
     }
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        generation++
+        lastAddress = null
+        reconnectScheduled = false
         ready = false
         writeQueue.clear()
         gatt?.disconnect()
         gatt?.close()
         gatt = null
+    }
+
+    /** Exponential backoff, capped at 60 s: 2, 4, 8, 16, 32, 60… */
+    @SuppressLint("MissingPermission")
+    private fun scheduleReconnect() {
+        val address = lastAddress ?: return
+        if (reconnectScheduled) return
+        reconnectScheduled = true
+        val delay = 2000L shl minOf(reconnectAttempt, 5)
+        val capped = minOf(delay, 60_000L)
+        reconnectAttempt++
+        listener.onLog("Reconnecting in ${capped / 1000}s")
+        handler.postDelayed({
+            reconnectScheduled = false
+            if (lastAddress == address) connect(address)
+        }, capped)
     }
 
     /** Sends a message, fragmenting it when it does not fit in one write. */
@@ -92,12 +120,14 @@ class BandTransport(
     private val callback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g !== gatt) return // stale callback from a previous connection
             if (newState == BluetoothGatt.STATE_CONNECTED) {
                 listener.onLog("Connected, requesting MTU")
                 g.requestMtu(517)
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                 ready = false
                 listener.onDisconnected()
+                scheduleReconnect()
             }
         }
 
@@ -193,6 +223,7 @@ class BandTransport(
                 synchronized(writeQueue) { writeQueue.add(reply) }
                 handler.post { drainQueue() }
                 ready = true
+                reconnectAttempt = 0
                 listener.onReady(transportMtu)
             } else {
                 listener.onLog("Unexpected pre-handshake data: ${frame.size} bytes")
