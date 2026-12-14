@@ -27,10 +27,24 @@ class BandTransport(
 ) {
     interface Listener {
         fun onReady(transportMtu: Int)
+        fun onPeer(peer: PeerInfo)
         fun onMessage(service: Int, payload: ByteArray)
         fun onLog(line: String)
         fun onDisconnected()
     }
+
+    /** Identity the band announces in its capability (peer description) frame. */
+    data class PeerInfo(
+        val protocolVersion: Int,
+        val softwareVersion: Int,
+        val configCode: Int,
+        val peerId: String,
+        val csdu: Int,
+        val apdu: Int,
+        val product: String,
+        val manufacturer: String,
+        val friendlyName: String,
+    )
 
     companion object {
         const val TAG = "FitBridge"
@@ -213,6 +227,37 @@ class BandTransport(
         }
     }
 
+    /**
+     * Parses the capability frame. Byte 0 is the length, so the peer
+     * description starts at byte 1: [1] type (20 = offer), [2..3] protocol
+     * version, [4..5] software version, [6] config code, [7..42] peer id,
+     * [43] mode, [44..45] CSDU, [46..49] APDU, [50..65] product,
+     * [66..81] manufacturer, [82..97] friendly name (fixed 16-byte strings).
+     */
+    private fun parsePeer(frame: ByteArray): PeerInfo? {
+        if (frame.size < 98) return null
+        fun u16(offset: Int) = ((frame[offset].toInt() and 0xFF) shl 8) or
+            (frame[offset + 1].toInt() and 0xFF)
+        fun u32(offset: Int) = (u16(offset).toLong() shl 16) or u16(offset + 2).toLong()
+        fun text(offset: Int): String =
+            String(frame, offset, 16, Charsets.ISO_8859_1).trimEnd('\u0000', ' ').trim()
+        // Fixed-size fields are padded, and peer ids can hold embedded NULs;
+        // keep only printable characters so they are safe to display.
+        fun clean(value: String): String =
+            value.filter { it.code in 32..126 }.trim()
+        return PeerInfo(
+            protocolVersion = u16(2),
+            softwareVersion = u16(4),
+            configCode = frame[6].toInt() and 0xFF,
+            peerId = clean(String(frame, 7, 36, Charsets.ISO_8859_1)),
+            csdu = u16(44),
+            apdu = u32(46).toInt(),
+            product = clean(text(50)),
+            manufacturer = clean(text(66)),
+            friendlyName = clean(text(82)),
+        )
+    }
+
     private fun handleIncoming(frame: ByteArray) {
         android.util.Log.i(TAG, "RX raw ${frame.size}B ${frame.joinToString(" ") { String.format("%02x", it.toInt() and 0xFF) }}")
         if (!ready) {
@@ -223,6 +268,7 @@ class BandTransport(
             ) {
                 val mtu = ((frame[0x2c].toInt() and 0xFF) shl 8) or (frame[0x2d].toInt() and 0xFF)
                 if (mtu in 15..500) transportMtu = mtu
+                parsePeer(frame)?.let { listener.onPeer(it) }
                 val reply = frame.copyOf()
                 reply[1] = 0x15
                 listener.onLog("Capability request received, transport MTU $transportMtu")

@@ -58,7 +58,9 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
     var log by remember { mutableStateOf(listOf<String>()) }
     var status by remember { mutableStateOf("Ready") }
     var battery by remember { mutableStateOf<Int?>(null) }
+    var charging by remember { mutableStateOf(0) }
     var firmware by remember { mutableStateOf<String?>(null) }
+    var peerInfo by remember { mutableStateOf<BandTransport.PeerInfo?>(null) }
     var connected by remember { mutableStateOf(false) }
 
     fun append(line: String) {
@@ -77,6 +79,10 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                         append("TX WatchInfo")
                         transportRef[0]?.send(Services.OOBE, BandMessages.watchInfo())
                     }, 250)
+                }
+
+                override fun onPeer(peer: BandTransport.PeerInfo) {
+                    peerInfo = peer
                 }
 
                 override fun onMessage(service: Int, payload: ByteArray) {
@@ -112,6 +118,7 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
                         Services.SETTINGS -> {
                             BandMessages.parseBattery(payload)?.let {
                                 battery = it.percent
+                                charging = it.charging
                                 status = "Battery ${it.percent}%"
                             }
                         }
@@ -154,12 +161,22 @@ private fun FitBridgeScreen(context: Context, requestPermissions: () -> Unit) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Status: $status", fontSize = 13.sp)
-                    Text("Battery: ${battery?.let { "$it%" } ?: "–"}")
+                    Text(
+                        "Battery: ${battery?.let { "$it%" } ?: "–"}" +
+                            if (charging > 0) " (charging)" else "",
+                    )
                     Text("Firmware: ${firmware ?: "–"}")
                     Text(
                         "Paired band: ${pairedFit3?.let { "${it.name} (${it.address})" } ?: "none found"}",
                         fontSize = 12.sp,
                     )
+                    peerInfo?.let { p ->
+                        Text(
+                            "Peer: ${p.product} by ${p.manufacturer} · proto ${p.protocolVersion} · " +
+                                "CSDU ${p.csdu} · APDU ${p.apdu}",
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
             }
 
