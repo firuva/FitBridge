@@ -33,6 +33,7 @@ class BandTransport(
     }
 
     companion object {
+        const val TAG = "FitBridge"
         val SERVICE: UUID = UUID.fromString("00001a1a-0000-1000-8000-00805f9b34fb")
         val NOTIFY: UUID = UUID.fromString("797ae4e9-2e58-4fe8-b48d-b5c79599fb9b")
         val WRITE: UUID = UUID.fromString("63e30bad-4206-4596-839f-e47cbf7a4b5d")
@@ -111,6 +112,10 @@ class BandTransport(
             return
         }
         val frames = SapFraming.fragment(service, message, transportMtu)
+        android.util.Log.i(
+            TAG,
+            "TX svc=$service ${message.joinToString(" ") { String.format("%02x", it.toInt() and 0xFF) }}",
+        )
         synchronized(writeQueue) {
             frames.forEach { writeQueue.add(it) }
         }
@@ -209,6 +214,7 @@ class BandTransport(
     }
 
     private fun handleIncoming(frame: ByteArray) {
+        android.util.Log.i(TAG, "RX raw ${frame.size}B ${frame.joinToString(" ") { String.format("%02x", it.toInt() and 0xFF) }}")
         if (!ready) {
             // Handshake: the band sends a raw 105-byte capability request
             // (byte 0 = 104, byte 1 = 0x14), not a framed message.
