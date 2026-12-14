@@ -14,6 +14,7 @@ import dev.fitbridge.session.HealthChunkReceiver
 import dev.fitbridge.session.HealthMessages
 import dev.fitbridge.session.HealthPackets
 import dev.fitbridge.session.NotificationCodec
+import dev.fitbridge.session.NotificationIcons
 import dev.fitbridge.session.PedometerIntervals
 import dev.fitbridge.session.Services
 import dev.fitbridge.session.Sleep
@@ -62,6 +63,8 @@ class BandSession(private val context: Context) {
     private val appIds = mutableMapOf<String, Int>()
     private val syncedAppIcons = mutableSetOf<String>()
     private val icons = mutableMapOf<String, android.graphics.Bitmap>()
+    private val iconChunker = NotificationCodec.IconChunker()
+    private var iconGeneration = 0
 
     private val chunkReceiver = HealthChunkReceiver { complete ->
         when (HealthPackets.typeOf(complete)) {
@@ -103,6 +106,14 @@ class BandSession(private val context: Context) {
                 if (sequence >= Int.MAX_VALUE) 1 else sequence + 1
             val iconUrl = "APP_ICON_$appId"
             if (!icons.containsKey(iconUrl)) appIcon(pending.packageName)?.let { icons[iconUrl] = it }
+            // Mono icons cannot be fetched back by url: they go inline as param 7.
+            val mono = if (iconCapability?.iconFormat == NotificationIcons.MONO) {
+                icons[iconUrl]?.let {
+                    NotificationIcons.encode(iconPixels(it, MONO_ICON_SIZE), MONO_ICON_SIZE, NotificationIcons.MONO)
+                }
+            } else {
+                null
+            }
             t.send(
                 Services.NOTIFICATION,
                 NotificationCodec.buildNotification(
@@ -117,6 +128,7 @@ class BandSession(private val context: Context) {
                         canReply = pending.canReply,
                         iconUrl = iconUrl,
                         iconNewlyAdded = syncedAppIcons.add(pending.packageName),
+                        iconBinary = mono,
                     ),
                 ),
             )
@@ -140,13 +152,92 @@ class BandSession(private val context: Context) {
         log = (log + line).takeLast(200)
     }
 
-    /** Answers the band's icon request with the app icon in its format. */
+    private companion object {
+        /** Largest agent-7 icon packet: 980 bytes total, 974 of image data. */
+        const val ICON_MAX_PACKET = 980
+
+        /** How long the band has to ack one icon chunk before it is dropped. */
+        const val ICON_ACK_TIMEOUT_MS = 15_000L
+
+        /** Mono icons are sent inline at the band's fixed 35px thumbnail size. */
+        const val MONO_ICON_SIZE = 35
+    }
+
+    /**
+     * Answers the band's icon request with the app icon in its advertised
+     * format. Skips silently when the icon or the capability is unknown
+     * rather than sending an empty image the band cannot render.
+     */
     private fun respondIcon(t: BandTransport, url: String, size: Int) {
-        val raw = icons[url]?.let { png ->
-            iconCapability?.let { encodeIcon(png, size, it.iconFormat) }
-        } ?: byteArrayOf()
-        t.send(Services.NOTIFICATION, NotificationCodec.iconResponse(url, raw, size))
-        append("Иконка $url: ${raw.size} байт (${size}px)")
+        val bitmap = icons[url]
+        if (bitmap == null) {
+            append("Иконка $url: нет изображения, пропуск")
+            return
+        }
+        val capability = iconCapability
+        if (capability == null) {
+            append("Иконка $url: формат часов неизвестен, пропуск")
+            return
+        }
+        val raw = NotificationIcons.encode(iconPixels(bitmap, size), size, capability.iconFormat)
+        if (raw == null) {
+            append("Иконка $url: формат ${capability.iconFormat} не поддерживается")
+            return
+        }
+        val response = NotificationCodec.iconResponse(url, raw, size)
+        if (response.size <= ICON_MAX_PACKET) {
+            t.send(Services.NOTIFICATION, response)
+            append("Иконка $url: ${raw.size} байт (${size}px)")
+            return
+        }
+        // Long icons travel as 3F chunks, each one after the band's 3E ack.
+        val first = iconChunker.start(response)
+        if (first == null) {
+            append("Иконка $url: предыдущая передача ещё идёт")
+            return
+        }
+        sendIconChunk(t, first)
+        append("Иконка $url: ${response.size} байт частями")
+    }
+
+    /** Scales the icon and reads it as ARGB pixels for the pure encoder. */
+    private fun iconPixels(bitmap: android.graphics.Bitmap, size: Int): IntArray {
+        val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, true)
+        val pixels = IntArray(size * size)
+        scaled.getPixels(pixels, 0, size, 0, 0, size, size)
+        return pixels
+    }
+
+    private fun sendIconChunk(t: BandTransport, chunk: ByteArray) {
+        iconGeneration++
+        t.send(Services.NOTIFICATION, chunk)
+        scheduleIconTimeout(iconGeneration)
+    }
+
+    /** Gives up on the transfer when the band stops acking a chunk. */
+    private fun scheduleIconTimeout(generation: Int) {
+        handler.postDelayed({
+            if (generation != iconGeneration) return@postDelayed
+            if (iconChunker.timeout()) {
+                status = "Иконка: таймаут подтверждения"
+                append("Иконка: подтверждение не получено, передача прервана")
+            }
+        }, ICON_ACK_TIMEOUT_MS)
+    }
+
+    private fun onIconAck(t: BandTransport, payload: ByteArray) {
+        when (val result = iconChunker.acknowledge(payload)) {
+            is NotificationCodec.IconChunker.AckResult.Next -> sendIconChunk(t, result.chunk)
+            NotificationCodec.IconChunker.AckResult.Done -> {
+                iconGeneration++
+                append("Иконка: передана на часы")
+            }
+            is NotificationCodec.IconChunker.AckResult.Failed -> {
+                iconGeneration++
+                append("Иконка: браслет отклонил передачу (${result.result})")
+            }
+            NotificationCodec.IconChunker.AckResult.Ignored -> Unit
+        }
     }
 
     /** Renders the installed app's launcher icon, or null when it is gone. */
@@ -159,48 +250,6 @@ class BandSession(private val context: Context) {
         drawable.draw(android.graphics.Canvas(bitmap))
         bitmap
     }.getOrNull()
-
-    private fun encodeIcon(source: android.graphics.Bitmap, size: Int, format: Int): ByteArray? {
-        if (format !in listOf(1, 2, 3, 5)) return null
-        val scaled = android.graphics.Bitmap.createScaledBitmap(source, size, size, true)
-        if (format == 1) {
-            val rowBytes = (size + 7) / 8
-            val bits = ByteArray(size * rowBytes)
-            for (y in 0 until size) for (x in 0 until size) {
-                if ((scaled.getPixel(x, y) ushr 24 and 0xFF) > 128) {
-                    val offset = y * rowBytes + x / 8
-                    bits[offset] = (bits[offset].toInt() or (1 shl (7 - x % 8))).toByte()
-                }
-            }
-            return bits
-        }
-        val out = ByteArray(size * size * if (format == 3) 4 else if (format == 5) 3 else 2)
-        var index = 0
-        for (y in 0 until size) for (x in 0 until size) {
-            val pixel = scaled.getPixel(x, y)
-            val alpha = pixel ushr 24 and 0xFF
-            val red = pixel ushr 16 and 0xFF
-            val green = pixel ushr 8 and 0xFF
-            val blue = pixel and 0xFF
-            when (format) {
-                2 -> {
-                    val rgb565 = ((red and 0xF8) shl 8) or ((green and 0xFC) shl 3) or (blue ushr 3)
-                    out[index++] = rgb565.toByte()
-                    out[index++] = (rgb565 ushr 8).toByte()
-                }
-                3 -> {
-                    out[index++] = red.toByte(); out[index++] = green.toByte()
-                    out[index++] = blue.toByte(); out[index++] = (255 - alpha).toByte()
-                }
-                5 -> {
-                    out[index++] = if (alpha > 127) 0 else 0xFF.toByte()
-                    out[index++] = ((red and 0xF8) or (green ushr 5)).toByte()
-                    out[index++] = (((green shl 3) and 0xE0) or (blue ushr 3)).toByte()
-                }
-            }
-        }
-        return out
-    }
 
     fun clearLog() {
         log = emptyList()
@@ -216,6 +265,9 @@ class BandSession(private val context: Context) {
     }
 
     fun disconnect() {
+        // Drop any icon transfer: its acks can no longer arrive.
+        iconChunker.reset()
+        iconGeneration++
         transport?.disconnect()
         transport = null
         connected = false
@@ -297,23 +349,24 @@ class BandSession(private val context: Context) {
                     BandMessages.parseCurrentFace(payload)?.let { currentFace = it }
                 }
                 Services.NOTIFICATION -> {
+                    // Id 3 (icon request) is checked before the 3E chunk ack:
+                    // the two are independent messages and must never shadow
+                    // each other.
+                    NotificationCodec.parseIconRequest(payload)?.let { (url, size) ->
+                        respondIcon(t, url, size)
+                    }
                     if (NotificationCodec.isIconChunkAck(payload)) {
-                        // Icon transfer ack: the icon batcher advances itself.
-                        append("Иконка: ack ${payload.joinToString(" ") { String.format("%02x", it) }}")
-                    } else {
-                        NotificationCodec.parseIconRequest(payload)?.let { (url, size) ->
-                            respondIcon(t, url, size)
-                        }
-                        NotificationCodec.parseCapability(payload)?.let {
-                            iconCapability = it
-                            append("Иконки часов: формат ${it.iconFormat}, размеры ${it.sizes}")
-                        }
-                        NotificationCodec.parseAck(payload)?.let {
-                            status = "Уведомление ${it.sequence}: ${if (it.accepted) "принято" else "отклонено"}"
-                        }
-                        NotificationCodec.parseBandCommand(payload)?.let {
-                            append("Команда часов: $it")
-                        }
+                        onIconAck(t, payload)
+                    }
+                    NotificationCodec.parseCapability(payload)?.let {
+                        iconCapability = it
+                        append("Иконки часов: формат ${it.iconFormat}, размеры ${it.sizes}")
+                    }
+                    NotificationCodec.parseAck(payload)?.let {
+                        status = "Уведомление ${it.sequence}: ${if (it.accepted) "принято" else "отклонено"}"
+                    }
+                    NotificationCodec.parseBandCommand(payload)?.let {
+                        append("Команда часов: $it")
                     }
                 }
                 Services.HEALTH -> handleHealth(t, payload)

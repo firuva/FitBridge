@@ -111,4 +111,156 @@ class NotificationCodecTest {
         assertNull(NotificationCodec.parseBandCommand(hex("4001")))
         assertFalse(false)
     }
+
+    @Test
+    fun parsesIconRequestFromRealPayload() {
+        // 03 | 09 0b APP_ICON_20 | 23 34  (id 3, url, size 52)
+        val payload = hex("03090b") + "APP_ICON_20".toByteArray() + hex("2334")
+        val request = NotificationCodec.parseIconRequest(payload)
+        assertEquals("APP_ICON_20" to 52, request)
+    }
+
+    @Test
+    fun iconRequestAndChunkAckDoNotShadowEachOther() {
+        // The request must parse even though the ack branch is checked too.
+        val request = hex("03090b") + "APP_ICON_20".toByteArray() + hex("2334")
+        val ack = hex("3e09")
+        assertFalse(NotificationCodec.isIconChunkAck(request))
+        assertTrue(NotificationCodec.isIconChunkAck(ack))
+        assertNull(NotificationCodec.parseIconRequest(ack))
+    }
+
+    @Test
+    fun iconRequestToleratesUnknownParamsAndVariableHeader() {
+        // Variable header 0x83 (format 1, request, id 3), count 4, then an
+        // unknown param 1, size before the url, and a trailing unknown id.
+        val payload = hex("8304") + hex("0101") + hex("2334") +
+            hex("090a") + "APP_ICON_7".toByteArray() + hex("0c02")
+        assertEquals("APP_ICON_7" to 52, NotificationCodec.parseIconRequest(payload))
+    }
+
+    @Test
+    fun rejectsIconRequestWithoutKnownUrlOrSize() {
+        assertNull(NotificationCodec.parseIconRequest(hex("03090b") + "OTHER_ICON".toByteArray()))
+        // Size outside the band's advertised range of 16..112.
+        val tooBig = hex("03090b") + "APP_ICON_20".toByteArray() + hex("2378")
+        assertNull(NotificationCodec.parseIconRequest(tooBig))
+        // Responses are ours, not requests.
+        assertNull(NotificationCodec.parseIconRequest(hex("43090b") + "APP_ICON_20".toByteArray()))
+    }
+
+    @Test
+    fun iconResponseLayout() {
+        val raw = byteArrayOf(1, 2, 3, 4)
+        val response = NotificationCodec.iconResponse("APP_ICON_20", raw, 52)
+        val url = "APP_ICON_20".toByteArray()
+        val expected = hex("4309") + byteArrayOf(url.size.toByte()) + url +
+            hex("07") + hex("04000000") + raw + hex("23") + hex("34000000")
+        assertArrayEquals(expected, response)
+    }
+
+    @Test
+    fun iconChunkerSplitsInto974ByteChunksWithFlags() {
+        // 52px RGBA is 10816 bytes; the response adds 22, so 10838 in total.
+        val data = ByteArray(10838) { (it % 251).toByte() }
+        val chunker = NotificationCodec.IconChunker()
+        val first = requireNotNull(chunker.start(data))
+        assertEquals(0x3F, first[0].toInt() and 0xFF)
+        assertEquals(0, first[1].toInt() and 0x03) // first
+        assertEquals(0, le32(first, 2))
+        assertEquals(974, first.size - 6)
+        assertTrue(chunker.active)
+
+        // 10838 = 11 * 974 + 124: eleven full chunks and a short last one.
+        val chunks = mutableListOf(first)
+        var ackCount = 0
+        while (true) {
+            val version = (chunks.last()[1].toInt() and 0xFF) ushr 3
+            val result = chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 1).toByte()))
+            if (result is NotificationCodec.IconChunker.AckResult.Next) {
+                chunks.add(result.chunk)
+                ackCount++
+            } else {
+                assertEquals(NotificationCodec.IconChunker.AckResult.Done, result)
+                break
+            }
+        }
+        assertEquals(12, chunks.size)
+        assertEquals(11, ackCount)
+        assertEquals(124, chunks.last().size - 6)
+        assertEquals(2, chunks.last()[1].toInt() and 0x03) // last
+        chunks.forEachIndexed { index, chunk ->
+            assertEquals(index, le32(chunk, 2))
+            if (index in 1 until chunks.lastIndex) assertEquals(1, chunk[1].toInt() and 0x03)
+        }
+        assertArrayEquals(data, chunks.flatMap { it.drop(6).toList() }.toByteArray())
+        assertFalse(chunker.active)
+    }
+
+    @Test
+    fun iconChunkerAdvancesOnlyOnMatchingAck() {
+        val data = ByteArray(2000) { it.toByte() }
+        val chunker = NotificationCodec.IconChunker()
+        val first = requireNotNull(chunker.start(data))
+        val version = (first[1].toInt() and 0xFF) ushr 3
+        // Stale version and a failed result neither advance nor send.
+        val stale = byteArrayOf(0x3E, (((version + 1) and 0x1F) shl 3 or 1).toByte())
+        assertEquals(NotificationCodec.IconChunker.AckResult.Ignored, chunker.acknowledge(stale))
+        val second = chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 1).toByte()))
+        assertTrue(second is NotificationCodec.IconChunker.AckResult.Next)
+        val rejected = chunker.acknowledge(byteArrayOf(0x3E, ((version shl 3) or 0).toByte()))
+        assertEquals(NotificationCodec.IconChunker.AckResult.Failed(0), rejected)
+        assertFalse(chunker.active)
+    }
+
+    @Test
+    fun iconChunkerTimesOutAndStartsOneJobAtATime() {
+        val chunker = NotificationCodec.IconChunker()
+        assertNull(chunker.start(ByteArray(100))) // fits in one packet
+        requireNotNull(chunker.start(ByteArray(5000)))
+        assertNull(chunker.start(ByteArray(5000))) // one job at a time
+        assertTrue(chunker.timeout())
+        assertFalse(chunker.active)
+        assertFalse(chunker.timeout())
+        requireNotNull(chunker.start(ByteArray(5000))) // new job after the timeout
+    }
+
+    @Test
+    fun monoIconTravelsInlineInParamSeven() {
+        val icon = byteArrayOf(0x55, 0x0A)
+        val message = NotificationCodec.buildNotification(
+            appId = 20,
+            NotificationCodec.Incoming(
+                sequence = 1,
+                title = "T",
+                body = "B",
+                appName = "A",
+                packageName = "io.test",
+                whenMillis = 0,
+                iconUrl = "APP_ICON_20",
+                iconBinary = icon,
+            ),
+        )
+        // Two extra params over the base ten: the url and the inline icon.
+        assertEquals(12, message[1].toInt() and 0xFF)
+        val marker = indexOf(message, byteArrayOf(7, 2, 0, 0, 0, 0x55, 0x0A))
+        assertTrue(marker >= 0)
+        // Param 7 comes before the announced url (param 9).
+        val url = indexOf(message, byteArrayOf(9, 11) + "APP_ICON_20".toByteArray())
+        assertTrue(marker < url)
+    }
+
+    private fun indexOf(haystack: ByteArray, needle: ByteArray): Int {
+        outer@ for (i in 0..haystack.size - needle.size) {
+            for (j in needle.indices) if (haystack[i + j] != needle[j]) continue@outer
+            return i
+        }
+        return -1
+    }
+
+    private fun le32(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
 }

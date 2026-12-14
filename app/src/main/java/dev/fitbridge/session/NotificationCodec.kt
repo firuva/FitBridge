@@ -71,16 +71,18 @@ object NotificationCodec {
         val popup: Boolean = true,
         val iconUrl: String? = null,
         val iconNewlyAdded: Boolean = false,
+        val iconBinary: ByteArray? = null,
     )
 
     /**
      * Builds the new-notification message:
      * `80|cmd <count> 00 01 01 <seq LE32> 06 <appId> 02 <millis LE64>
      *  03 <title> 04 <len16> <body> 0e <appName> 0f 01 10 00 [0c cat] [0d 01]
-     *  [09 <iconUrl>] [13 01] 12 <pkg>`.
+     *  [07 <len32> <icon>] [09 <iconUrl>] [13 01] 12 <pkg>`.
      * Param 1 carries the notification sequence; the app id travels as a
      * string in param 6. [Incoming.iconUrl] is announced in param 9 so the
-     * band can request the icon back with notification id 3.
+     * band can request the icon back with notification id 3, while a mono
+     * [Incoming.iconBinary] travels inline in param 7.
      */
     fun buildNotification(appId: Int, n: Incoming): ByteArray {
         val command = if (n.popup) Command.NEW else Command.NEW_SILENT
@@ -89,6 +91,7 @@ object NotificationCodec {
         if (n.canReply) count++
         if (n.iconUrl != null) count++
         if (n.iconUrl != null && n.iconNewlyAdded) count++
+        if (n.iconBinary != null) count++
 
         val out = mutableListOf<Byte>()
         out.add((0x80 or command).toByte())
@@ -109,6 +112,11 @@ object NotificationCodec {
         out.add(16); out.add(0)
         if (!n.category.isNullOrBlank()) appendString(out, 12, n.category, 60)
         if (n.canReply) { out.add(13); out.add(1) }
+        n.iconBinary?.let { icon ->
+            out.add(7)
+            repeat(4) { out.add((icon.size shr (8 * it)).toByte()) }
+            icon.forEach { out.add(it) }
+        }
         if (n.iconUrl != null) {
             appendString(out, 9, n.iconUrl, 60)
             if (n.iconNewlyAdded) { out.add(19); out.add(1) }
@@ -204,43 +212,156 @@ object NotificationCodec {
         return null
     }
 
-    /** Chunked icon transfer ack from the band: `3E <version<<3 | result>`. */
+    /**
+     * Chunked icon transfer ack from the band: `3E <version<<3 | result>`.
+     * Id 62 is only ever used by that ack, so the id alone identifies it.
+     */
     fun isIconChunkAck(payload: ByteArray): Boolean =
         payload.size >= 2 && (payload[0].toInt() and 0xFF) == 0x3E
 
     /**
      * The band asks for an announced icon: header id 3 (request), then
      * `09 <len> <APP_ICON_id>` and `23 <size>`. Returns the URL and size.
+     *
+     * Parameters are walked one by one, so extra ids or a different order do
+     * not hide the request; a variable-format header carries a count byte
+     * first. Responses (bit 6 set) are rejected: they are ours, not the band's.
      */
     fun parseIconRequest(payload: ByteArray): Pair<String, Int>? {
-        if (payload.size < 2) return null
+        if (payload.isEmpty()) return null
         val header = payload[0].toInt() and 0xFF
         if ((header and 0x3F) != Command.APP_ICON_REQUEST) return null
         if (header and 0x40 != 0) return null // requests only
+        var i = 1
+        if (header and 0x80 != 0) i++ // variable format: skip the param count
         var url: String? = null
         var size = 35
-        var i = 1
-        repeat(2) {
-            if (i >= payload.size) return@repeat
-            when (payload[i].toInt() and 0xFF) {
+        while (i < payload.size) {
+            val id = payload[i].toInt() and 0xFF
+            i++
+            when (id) {
                 9 -> {
+                    if (i >= payload.size) break
+                    val length = payload[i].toInt() and 0xFF
                     i++
-                    if (i < payload.size) {
-                        val length = payload[i].toInt() and 0xFF
-                        i++
-                        if (i + length <= payload.size) {
-                            url = String(payload, i, length, Charsets.UTF_8)
-                            i += length
-                        }
-                    }
+                    if (i + length > payload.size) break
+                    url = String(payload, i, length, Charsets.UTF_8)
+                    i += length
                 }
                 35 -> {
+                    if (i >= payload.size) break
+                    size = payload[i].toInt() and 0xFF
                     i++
-                    if (i < payload.size) size = payload[i].toInt() and 0xFF
                 }
+                // Unknown id: its value is a single byte in every observed
+                // request, so step over it and resynchronise.
+                else -> i++
             }
         }
         return url?.takeIf { it.startsWith("APP_ICON_") && size in 16..112 }?.let { it to size }
+    }
+
+    /**
+     * One icon transfer at a time, split into `3F` chunks of at most
+     * [maxPacket] bytes:
+     * `3F <version<<3 | flag> <chunkNumber LE32> <data>`, flag 0 = first,
+     * 1 = middle, 2 = last. The band acks every chunk with
+     * `3E <version<<3 | result>` (result 0 = failure) and only then may the
+     * next chunk be written.
+     */
+    class IconChunker(private val maxPacket: Int = 980) {
+
+        sealed interface AckResult {
+            /** The ack was accepted and [chunk] is the next chunk to send. */
+            data class Next(val chunk: ByteArray) : AckResult
+            /** The ack was accepted and the whole payload has been sent. */
+            data object Done : AckResult
+            /** The band rejected the transfer. */
+            data class Failed(val result: Int) : AckResult
+            /** Not an ack for the job in flight (or no job): do nothing. */
+            data object Ignored : AckResult
+        }
+
+        /** Header size of a `3F` chunk: id, flag byte and chunk number. */
+        private val headerSize = 6
+
+        private var payload: ByteArray? = null
+        private var offset = 0
+        private var number = 0
+        private var version = -1
+
+        val active: Boolean get() = payload != null
+
+        init {
+            require(maxPacket > headerSize) { "packet too small" }
+        }
+
+        /**
+         * Starts a job and returns its first chunk, or null when one is
+         * already running or [data] fits in a single packet.
+         */
+        fun start(data: ByteArray): ByteArray? {
+            if (payload != null) return null
+            if (data.size <= maxPacket) return null
+            payload = data.copyOf()
+            offset = 0
+            number = 0
+            version = (version + 1) and 0x1F
+            return nextChunk()
+        }
+
+        /** Handles a band ack and returns what to do next. */
+        fun acknowledge(message: ByteArray): AckResult {
+            val data = payload ?: return AckResult.Ignored
+            if (message.size < 2 || (message[0].toInt() and 0xFF) != 0x3E) {
+                return AckResult.Ignored
+            }
+            val flag = message[1].toInt() and 0xFF
+            if ((flag ushr 3) != version) return AckResult.Ignored // stale ack
+            val result = flag and 0x07
+            if (result == 0) {
+                payload = null
+                return AckResult.Failed(result)
+            }
+            if (offset >= data.size) {
+                payload = null
+                return AckResult.Done
+            }
+            return AckResult.Next(nextChunk())
+        }
+
+        /** Drops the job after a missing ack. Returns true if one was running. */
+        fun timeout(): Boolean {
+            if (payload == null) return false
+            payload = null
+            return true
+        }
+
+        /** Forgets the job, e.g. when the band disconnects. */
+        fun reset() {
+            payload = null
+        }
+
+        private fun nextChunk(): ByteArray {
+            val data = payload!!
+            val count = minOf(maxPacket - headerSize, data.size - offset)
+            val flag = when {
+                number == 0 -> 0
+                offset + count == data.size -> 2
+                else -> 1
+            }
+            val chunk = ByteArray(headerSize + count)
+            chunk[0] = 0x3F
+            chunk[1] = ((version shl 3) or flag).toByte()
+            chunk[2] = number.toByte()
+            chunk[3] = (number ushr 8).toByte()
+            chunk[4] = (number ushr 16).toByte()
+            chunk[5] = (number ushr 24).toByte()
+            data.copyInto(chunk, headerSize, offset, offset + count)
+            offset += count
+            number++
+            return chunk
+        }
     }
 
     /** Reply to an icon request: `43 09 <url> 07 <len32> <raw> 23 <size LE32>`. */
