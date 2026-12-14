@@ -59,12 +59,41 @@ class BandSession(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private var transport: BandTransport? = null
     private var healthSequence = 0
-    private val notificationSequence = intArrayOf(1)
+
+    /**
+     * Notification state survives process restarts: the band keys
+     * notifications by sequence, so restarting at 1 again would make every
+     * new notification look like an update of an old one.
+     */
+    private val prefs = context.getSharedPreferences("fitbridge_notifications", Context.MODE_PRIVATE)
+    private var notificationSequence = prefs.getInt(KEY_SEQUENCE, 1)
     private val appIds = mutableMapOf<String, Int>()
     private val syncedAppIcons = mutableSetOf<String>()
     private val icons = mutableMapOf<String, android.graphics.Bitmap>()
     private val iconChunker = NotificationCodec.IconChunker()
     private var iconGeneration = 0
+
+    private fun nextSequence(): Int {
+        val sequence = notificationSequence
+        notificationSequence = if (sequence >= Int.MAX_VALUE) 1 else sequence + 1
+        prefs.edit().putInt(KEY_SEQUENCE, notificationSequence).apply()
+        return sequence
+    }
+
+    private fun appIdFor(packageName: String): Int {
+        appIds[packageName]?.let { return it }
+        val key = "app:$packageName"
+        val stored = prefs.getInt(key, -1)
+        val id = if (stored >= 20) stored else {
+            val used = prefs.all.values.filterIsInstance<Int>().toSet()
+            var next = 20
+            while (next in used) next++
+            prefs.edit().putInt(key, next).apply()
+            next
+        }
+        appIds[packageName] = id
+        return id
+    }
 
     private val chunkReceiver = HealthChunkReceiver { complete ->
         when (HealthPackets.typeOf(complete)) {
@@ -100,10 +129,8 @@ class BandSession(private val context: Context) {
         override fun forward(pending: Forwarder.Pending) {
             val t = transport ?: return
             if (!connected) return
-            val appId = appIds.getOrPut(pending.packageName) { 20 + appIds.size % 32000 }
-            val sequence = notificationSequence[0]
-            notificationSequence[0] =
-                if (sequence >= Int.MAX_VALUE) 1 else sequence + 1
+            val appId = appIdFor(pending.packageName)
+            val sequence = nextSequence()
             val iconUrl = "APP_ICON_$appId"
             if (!icons.containsKey(iconUrl)) appIcon(pending.packageName)?.let { icons[iconUrl] = it }
             // Mono icons cannot be fetched back by url: they go inline as param 7.
@@ -161,6 +188,9 @@ class BandSession(private val context: Context) {
 
         /** Mono icons are sent inline at the band's fixed 35px thumbnail size. */
         const val MONO_ICON_SIZE = 35
+
+        /** Key of the last used notification sequence in the prefs file. */
+        const val KEY_SEQUENCE = "sequence"
     }
 
     /**
