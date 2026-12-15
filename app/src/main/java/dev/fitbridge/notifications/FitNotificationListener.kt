@@ -1,16 +1,37 @@
 package dev.fitbridge.notifications
 
 import android.app.Notification
+import android.app.PendingIntent
+import android.app.RemoteInput
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 
 /**
  * Receives phone notifications and hands the forwardable ones to
  * [Forwarder], which sends them to the band while it is connected.
+ *
+ * It also answers band replies: the band sends only a notification sequence,
+ * so the notification key is looked up in [Forwarder] and the reply text is
+ * delivered through that notification's RemoteInput action.
  */
 class FitNotificationListener : NotificationListenerService() {
+
+    override fun onCreate() {
+        super.onCreate()
+        Forwarder.registerReplyHandler(
+            Forwarder.ReplyHandler { sequence, text -> onBandReply(sequence, text) },
+        )
+    }
+
+    override fun onDestroy() {
+        Forwarder.registerReplyHandler(null)
+        super.onDestroy()
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!shouldForward(sbn)) return
@@ -50,10 +71,46 @@ class FitNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        Forwarder.forget(sbn.key)
         Forwarder.get()?.removed(sbn.key)
     }
 
-    private fun pickBody(extras: android.os.Bundle): String {
+    /** Called with the band's reply for [sequence]; returns false if lost. */
+    fun onBandReply(sequence: Int, text: String): Boolean {
+        val key = Forwarder.keyFor(sequence)
+        if (key == null) {
+            Log.w(TAG, "no notification for sequence $sequence")
+            return false
+        }
+        val sbn = activeNotifications?.firstOrNull { it.key == key }
+        if (sbn == null) {
+            Log.w(TAG, "notification $key is gone")
+            return false
+        }
+        val action = sbn.notification?.actions
+            ?.firstOrNull { !it.remoteInputs.isNullOrEmpty() }
+        if (action == null) {
+            // The notification may still be shown, just not replyable.
+            Log.i(TAG, "notification $key has no RemoteInput, reply dropped")
+            return false
+        }
+        val inputs = action.remoteInputs.orEmpty()
+        val results = Bundle()
+        for (input in inputs) {
+            results.putCharSequence(input.resultKey, text)
+        }
+        val intent = Intent()
+        RemoteInput.addResultsToIntent(inputs, intent, results)
+        return try {
+            action.actionIntent.send(this, 0, intent)
+            true
+        } catch (e: PendingIntent.CanceledException) {
+            Log.w(TAG, "reply action for $key is gone", e)
+            false
+        }
+    }
+
+    private fun pickBody(extras: Bundle): String {
         extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.let {
             if (it.isNotBlank()) return it
         }
@@ -78,5 +135,9 @@ class FitNotificationListener : NotificationListenerService() {
         val template = extras.getString("android.template").orEmpty()
         if (template.contains("MediaStyle", ignoreCase = true)) return false
         return true
+    }
+
+    private companion object {
+        const val TAG = "FitNotifications"
     }
 }

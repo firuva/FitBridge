@@ -113,6 +113,101 @@ class NotificationCodecTest {
     }
 
     @Test
+    fun parsesBandReplyFromFixedHeader() {
+        // Fixed header 0A, sequence in param 1 (four bytes LE), text in param 10
+        // with a one-byte length, as in the other agent-7 commands.
+        val payload = hex("0a") + hex("01") + hex("2a000000") +
+            hex("0a") + hex("02") + "OK".toByteArray()
+        assertEquals(
+            NotificationCodec.BandCommand.Reply(42, "OK"),
+            NotificationCodec.parseBandCommand(payload),
+        )
+    }
+
+    @Test
+    fun parsesBandReplyFromVariableHeader() {
+        // Variable header 8A (bit 7 set), count 3, then the same params with an
+        // extra one in between; the count byte must not be read as a param id.
+        val text = "Привет".toByteArray()
+        val payload = hex("8a03") + hex("01") + hex("07000000") +
+            hex("0f01") + hex("0a") + byteArrayOf(text.size.toByte()) + text
+        assertEquals(
+            NotificationCodec.BandCommand.Reply(7, "Привет"),
+            NotificationCodec.parseBandCommand(payload),
+        )
+    }
+
+    @Test
+    fun replyToleratesParamsBeforeSequenceAndTrailingIds() {
+        // Unknown ids before the sequence and after the text are skipped one
+        // byte at a time, like the icon request parser does.
+        val payload = hex("0a") + hex("0001") + hex("1000") +
+            hex("01") + hex("01000000") +
+            hex("0a") + hex("01") + "y".toByteArray() + hex("1301")
+        assertEquals(
+            NotificationCodec.BandCommand.Reply(1, "y"),
+            NotificationCodec.parseBandCommand(payload),
+        )
+    }
+
+    @Test
+    fun replySequenceByteTenIsNotMistakenForText() {
+        // Sequence 10 = 0a 00 00 00: a naive scan for id 10 would read the
+        // first sequence byte as the text param and return an empty text.
+        val payload = hex("0a") + hex("01") + hex("0a000000") +
+            hex("0a") + hex("03") + "abc".toByteArray()
+        assertEquals(
+            NotificationCodec.BandCommand.Reply(10, "abc"),
+            NotificationCodec.parseBandCommand(payload),
+        )
+    }
+
+    @Test
+    fun longReplyIsTruncatedOnCodePointBoundary() {
+        // Cyrillic is two bytes per char; the band's limit is 100 bytes.
+        val long = "я".repeat(notificationLimitChars() + 10)
+        val bytes = long.toByteArray(Charsets.UTF_8)
+        val payload = hex("0a") + hex("01") + hex("05000000") +
+            hex("0a") + byteArrayOf(truncateLengthToByte(bytes.size)) + bytes
+        val command = NotificationCodec.parseBandCommand(payload)
+        assertTrue(command is NotificationCodec.BandCommand.Reply)
+        val text = (command as NotificationCodec.BandCommand.Reply).text
+        assertEquals(NotificationCodec.REPLY_MAX_BYTES, text.toByteArray(Charsets.UTF_8).size)
+        assertEquals(NotificationCodec.REPLY_MAX_BYTES / 2, text.length)
+        assertEquals(long.take(text.length), text)
+    }
+
+    @Test
+    fun rejectsReplyWithoutSequenceOrText() {
+        // Text but no sequence.
+        assertNull(
+            NotificationCodec.parseBandCommand(
+                hex("0a") + hex("0a") + hex("02") + "hi".toByteArray(),
+            ),
+        )
+        // Sequence but no text.
+        assertNull(
+            NotificationCodec.parseBandCommand(hex("0a") + hex("01") + hex("05000000")),
+        )
+        // Blank text is not a usable reply.
+        assertNull(
+            NotificationCodec.parseBandCommand(
+                hex("0a") + hex("01") + hex("05000000") + hex("0a") + hex("01") + hex("20"),
+            ),
+        )
+        // Text length runs past the payload.
+        assertNull(
+            NotificationCodec.parseBandCommand(
+                hex("0a") + hex("01") + hex("05000000") + hex("0a") + hex("09") + hex("4142"),
+            ),
+        )
+    }
+
+    private fun notificationLimitChars(): Int = NotificationCodec.REPLY_MAX_BYTES / 2
+
+    private fun truncateLengthToByte(length: Int): Byte = (length and 0xFF).toByte()
+
+    @Test
     fun parsesIconRequestFromRealPayload() {
         // 03 | 09 0b APP_ICON_20 | 23 34  (id 3, url, size 52)
         val payload = hex("03090b") + "APP_ICON_20".toByteArray() + hex("2334")

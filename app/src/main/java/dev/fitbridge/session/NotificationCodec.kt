@@ -8,6 +8,13 @@ import dev.fitbridge.protocol.SaMessages
  */
 object NotificationCodec {
 
+    /**
+     * Longest reply text the band accepts for a notification: its display
+     * shows only a few lines and the payload length is a single byte, so
+     * anything longer is cut on a code-point boundary by [parseBandCommand].
+     */
+    const val REPLY_MAX_BYTES = 100
+
     object Command {
         const val NEW = 0
         const val DELETE_FROM_MOBILE = 1
@@ -175,11 +182,7 @@ object NotificationCodec {
             Command.DELETE_FROM_BAND -> sequenceOf(payload)?.let { BandCommand.Delete(it) }
             Command.CLEAR_ALL_FROM_BAND -> BandCommand.ClearAll
             Command.SHOW_ON_DEVICE -> sequenceOf(payload)?.let { BandCommand.ShowOnPhone(it) }
-            Command.ACTION -> {
-                val seq = sequenceOf(payload) ?: return null
-                val text = replyText(payload) ?: return null
-                BandCommand.Reply(seq, text)
-            }
+            Command.ACTION -> parseReply(payload)
             else -> null
         }
     }
@@ -195,21 +198,46 @@ object NotificationCodec {
         return null
     }
 
-    /** Reply text: param 10, one-byte length, UTF-8. */
-    private fun replyText(payload: ByteArray): String? {
+    /**
+     * Reply command (header id 10): param 1 = notification sequence (four
+     * bytes LE, as in every other agent-7 message), param 10 = reply text with
+     * a one-byte length. Both fixed (`0A 01 <seq> 0A <len> <text>`) and
+     * variable (`8A <count> …`) headers occur, so parameters are walked one by
+     * one, skipping the count byte when bit 7 is set. Walking by id stops a
+     * sequence byte that happens to equal 10 from being read as the text
+     * parameter. The text is cut to [REPLY_MAX_BYTES].
+     */
+    private fun parseReply(payload: ByteArray): BandCommand.Reply? {
         val variable = payload[0].toInt() and 0x80 != 0
         var i = if (variable) 2 else 1
-        while (i + 1 < payload.size) {
-            if ((payload[i].toInt() and 0xFF) == 10) {
-                val length = payload[i + 1].toInt() and 0xFF
-                if (i + 2 + length <= payload.size) {
-                    val text = String(payload, i + 2, length, Charsets.UTF_8)
-                    return text.ifBlank { null }
-                }
-            }
+        var sequence = 0
+        var text: String? = null
+        while (i < payload.size) {
+            val id = payload[i].toInt() and 0xFF
             i++
+            when (id) {
+                1 -> {
+                    if (i + 4 > payload.size) break
+                    sequence = le32(payload, i)
+                    i += 4
+                }
+                10 -> {
+                    if (i >= payload.size) break
+                    val length = payload[i].toInt() and 0xFF
+                    i++
+                    if (i + length > payload.size) break
+                    text = String(payload, i, length, Charsets.UTF_8)
+                    i += length
+                }
+                // Unknown id: its value is a single byte in every observed
+                // command (00 01, 0f 01, 10 00 …), so step over it.
+                else -> i++
+            }
         }
-        return null
+        if (sequence <= 0) return null
+        val reply = text?.let { truncateUtf8(it, REPLY_MAX_BYTES) } ?: return null
+        if (reply.isBlank()) return null
+        return BandCommand.Reply(sequence, reply)
     }
 
     /**
