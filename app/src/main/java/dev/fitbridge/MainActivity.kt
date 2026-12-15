@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import dev.fitbridge.band.BandSession
 import dev.fitbridge.ble.BlePermissions
 import dev.fitbridge.notifications.Forwarder
+import dev.fitbridge.session.MediaMessages
 import dev.fitbridge.session.NotificationCodec
 import dev.fitbridge.session.OrderCodecs
 import dev.fitbridge.session.Sleep
@@ -407,6 +408,96 @@ private fun BandTab(session: BandSession, permissionOk: Boolean, modifier: Modif
         NotificationsCard(session, canWrite)
         QuickMessagesCard(session, canWrite)
         MenuOrderCard(session, canWrite)
+        MediaCard()
+    }
+}
+
+/**
+ * Media card for the band tab.
+ *
+ * [BandSession] keeps its MediaBridge private and exposes no media state or
+ * transport API, so no values are passed in and the card shows placeholders
+ * instead of inventing a session API.
+ */
+@Composable
+private fun MediaCard(
+    nowPlaying: String? = null,
+    playback: MediaMessages.Playback? = null,
+    volume: Int? = null,
+    volumeMax: Int? = null,
+) {
+    val context = LocalContext.current
+    val hasMedia = nowPlaying != null || playback != null || volume != null
+    val unavailable = {
+        Toast.makeText(
+            context,
+            "Управление плеером недоступно в текущей сессии",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Медиа", style = MaterialTheme.typography.titleMedium)
+            InfoRow("Сейчас играет", nowPlaying ?: "Нет данных")
+            InfoRow(
+                "Состояние",
+                when (playback) {
+                    MediaMessages.Playback.PLAYING -> "Играет"
+                    MediaMessages.Playback.PAUSED -> "Пауза"
+                    MediaMessages.Playback.STOPPED -> "Остановлено"
+                    null -> "Нет данных"
+                },
+            )
+            VolumeRow(volume, volumeMax)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(enabled = hasMedia, onClick = unavailable) { Text("⏮") }
+                OutlinedButton(enabled = hasMedia, onClick = unavailable) {
+                    Text(if (playback == MediaMessages.Playback.PLAYING) "⏸" else "▶")
+                }
+                OutlinedButton(enabled = hasMedia, onClick = unavailable) { Text("⏭") }
+            }
+        }
+    }
+}
+
+/** Volume level as a proportional bar, or a placeholder when unknown. */
+@Composable
+private fun VolumeRow(volume: Int?, volumeMax: Int?) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Громкость", fontSize = 13.sp)
+        if (volume == null || volumeMax == null || volumeMax <= 0) {
+            Text(
+                "Нет данных",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            return@Row
+        }
+        val fraction = volume.coerceIn(0, volumeMax).toFloat() / volumeMax
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .height(8.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp)),
+        ) {
+            Box(
+                Modifier
+                    .weight(fraction.coerceAtLeast(0.001f))
+                    .fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp)),
+            )
+            Box(Modifier.weight((1f - fraction).coerceAtLeast(0.001f)))
+        }
+        Text(
+            "$volume из $volumeMax",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
