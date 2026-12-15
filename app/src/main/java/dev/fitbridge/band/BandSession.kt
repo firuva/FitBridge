@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import dev.fitbridge.ble.BandTransport
 import dev.fitbridge.notifications.Forwarder
 import dev.fitbridge.protocol.SaMessages
+import dev.fitbridge.session.ActivityGoals
 import dev.fitbridge.session.BandMessages
 import dev.fitbridge.session.HealthChunkReceiver
 import dev.fitbridge.session.HealthMessages
@@ -44,6 +45,12 @@ class BandSession(private val context: Context) {
     var heartRate by mutableStateOf<Int?>(null)
         private set
     var sleepMinutes by mutableStateOf<Int?>(null)
+        private set
+    /** Minutes per sleep stage value, from the last stage packet. */
+    var sleepStages by mutableStateOf<Map<Int, Int>?>(null)
+        private set
+    /** Daily activity goals reported by the band. */
+    var goals by mutableStateOf<ActivityGoals.Goal?>(null)
         private set
     var peerInfo by mutableStateOf<BandTransport.PeerInfo?>(null)
         private set
@@ -99,6 +106,9 @@ class BandSession(private val context: Context) {
     }
 
     private val chunkReceiver = HealthChunkReceiver { complete ->
+        // Goal datasets (types 9/0x7C/0x7D) share the health envelope, so they
+        // are recognized by their own parser before the data-type switch.
+        if (handleGoal(complete)) return@HealthChunkReceiver
         when (HealthPackets.typeOf(complete)) {
             HealthPackets.TYPE_PEDOMETER -> {
                 val records = PedometerIntervals.parse(complete)
@@ -119,10 +129,11 @@ class BandSession(private val context: Context) {
                     append("Пульс: $it")
                 }
             }
-            HealthPackets.TYPE_SLEEP -> {
-                Sleep.parseMinutes(complete)?.let {
-                    sleepMinutes = it
-                    append("Сон: $it мин")
+            HealthPackets.TYPE_SLEEP, HealthPackets.TYPE_SLEEP_STAGE -> {
+                Sleep.parse(complete)?.let { summary ->
+                    sleepMinutes = summary.totalMinutes
+                    if (summary.stageMinutes.isNotEmpty()) sleepStages = summary.stageMinutes
+                    append("Сон: ${summary.totalMinutes} мин")
                 }
             }
         }
@@ -316,6 +327,23 @@ class BandSession(private val context: Context) {
         t.send(Services.HEALTH, HealthMessages.requestData(healthSequence))
     }
 
+    /** Asks the band for its stored daily activity goals (service 10). */
+    fun requestGoals() {
+        transport?.send(Services.HEALTH, ActivityGoals.request())
+        append("Запрос целей активности")
+    }
+
+    /** Stores the goals of one goal packet; false when it is not one. */
+    private fun handleGoal(packet: ByteArray): Boolean {
+        val goal = ActivityGoals.parse(packet) ?: return false
+        goals = goal
+        append(
+            "Цели: шаги ${goal.steps ?: "–"}, калории ${goal.calories ?: "–"}, " +
+                "минуты ${goal.activeMinutes ?: "–"}",
+        )
+        return true
+    }
+
     /** Sends a synthetic notification through the same path as real ones. */
     fun sendTestNotification() {
         sink.forward(
@@ -427,6 +455,7 @@ class BandSession(private val context: Context) {
         status = "Настройка завершена"
         t.send(Services.SETTINGS, BandMessages.batteryRequest())
         handler.postDelayed({ syncNow() }, 400)
+        handler.postDelayed({ requestGoals() }, 700)
         handler.postDelayed({
             transport?.send(Services.NOTIFICATION, NotificationCodec.capabilityRequest())
         }, 650)

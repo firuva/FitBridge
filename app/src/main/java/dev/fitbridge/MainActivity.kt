@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -45,12 +48,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.fitbridge.band.BandSession
 import dev.fitbridge.ble.BlePermissions
+import dev.fitbridge.session.Sleep
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -161,6 +166,8 @@ private fun HomeTab(
     ) {
         StatusCard(session, pairedBand, connecting)
         MetricsGrid(session)
+        SleepStagesCard(session)
+        GoalsCard(session)
 
         if (!permissionsOk) {
             Card(Modifier.fillMaxWidth()) {
@@ -288,6 +295,94 @@ private fun MetricsGrid(session: BandSession) {
             }
         }
         if (metrics.all { it.second == null }) EmptyHint()
+    }
+}
+
+/** Sleep stage breakdown with a proportional bar per stage. */
+@Composable
+private fun SleepStagesCard(session: BandSession) {
+    val stages = session.sleepStages ?: return
+    if (stages.isEmpty()) return
+    val total = stages.values.sum().coerceAtLeast(1)
+    // Fixed order so the rows do not jump between packets; unknown kinds last.
+    val order = listOf(Sleep.LIGHT, Sleep.DEEP, Sleep.REM, Sleep.AWAKE)
+    val rows = stages.entries.sortedWith(
+        compareBy({ order.indexOf(it.key).takeIf { i -> i >= 0 } ?: order.size }, { it.key }),
+    )
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Стадии сна", style = MaterialTheme.typography.titleMedium)
+            rows.forEach { (kind, minutes) ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(Sleep.stageName(kind), fontSize = 13.sp)
+                        Text(
+                            formatSleep(minutes),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .background(
+                                MaterialTheme.colorScheme.surfaceVariant,
+                                RoundedCornerShape(4.dp),
+                            ),
+                    ) {
+                        Box(
+                            Modifier
+                                .weight(minutes.toFloat().coerceAtLeast(0.5f))
+                                .fillMaxHeight()
+                                .background(stageColor(kind), RoundedCornerShape(4.dp)),
+                        )
+                        Box(Modifier.weight((total - minutes).toFloat().coerceAtLeast(0.5f)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One theme color per stage so the bars stay distinguishable. */
+@Composable
+private fun stageColor(kind: Int): Color =
+    when (kind) {
+        Sleep.LIGHT -> MaterialTheme.colorScheme.primary
+        Sleep.DEEP -> MaterialTheme.colorScheme.tertiary
+        Sleep.REM -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+/** Daily activity goals with a button to ask the band again. */
+@Composable
+private fun GoalsCard(session: BandSession) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Цели активности", style = MaterialTheme.typography.titleMedium)
+                TextButton(
+                    enabled = session.connected,
+                    onClick = { session.requestGoals() },
+                ) { Text("Запросить") }
+            }
+            val goals = session.goals
+            if (goals == null) {
+                EmptyHint("Нет данных")
+            } else {
+                InfoRow("Шаги", goals.steps?.toString() ?: "–")
+                InfoRow("Калории", goals.calories?.toString() ?: "–")
+                InfoRow("Активные минуты", goals.activeMinutes?.toString() ?: "–")
+            }
+        }
     }
 }
 
