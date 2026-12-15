@@ -62,6 +62,9 @@ class BandSession(private val context: Context) {
         private set
     var currentFace by mutableStateOf<BandMessages.FaceId?>(null)
         private set
+    /** Installed faces from the last list reply; null until one arrives. */
+    var faceList by mutableStateOf<List<BandMessages.FaceInfo>?>(null)
+        private set
     var log by mutableStateOf(listOf<String>())
         private set
 
@@ -376,6 +379,28 @@ class BandSession(private val context: Context) {
         }, 600)
     }
 
+    // ---- Watch faces ----
+
+    /**
+     * Asks the band for the installed face list. The request is the bare
+     * message id 1 (service 6), as the reference implementation sends it;
+     * BandMessages has no builder for it, so it is built inline.
+     */
+    fun refreshFaceList() {
+        transport?.send(Services.WATCHFACE, byteArrayOf(0x01))
+        append("Запрос списка циферблатов")
+    }
+
+    /** Switches to an installed face and re-reads the current one afterwards. */
+    fun applyFace(face: BandMessages.FaceInfo) {
+        val t = transport ?: return
+        t.send(Services.WATCHFACE, BandMessages.switchFace(face.id, face.sampler))
+        append("Циферблат: выбор №${face.id} (стиль ${face.sampler})")
+        handler.postDelayed({
+            transport?.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
+        }, 600)
+    }
+
     private val listener = object : BandTransport.Listener {
         override fun onReady(transportMtu: Int) {
             status = "Сессия готова (MTU $transportMtu)"
@@ -409,6 +434,10 @@ class BandSession(private val context: Context) {
                 }
                 Services.WATCHFACE -> {
                     BandMessages.parseCurrentFace(payload)?.let { currentFace = it }
+                    BandMessages.parseFaceList(payload)?.let {
+                        faceList = it
+                        append("Циферблаты: установлено ${it.size}")
+                    }
                 }
                 Services.NOTIFICATION -> {
                     // Id 3 (icon request) is checked before the 3E chunk ack:
@@ -463,6 +492,7 @@ class BandSession(private val context: Context) {
             transport?.send(Services.SETTINGS, BandMessages.fullSettingsRequest())
             transport?.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
         }, 900)
+        handler.postDelayed({ refreshFaceList() }, 1200)
         repeat(10) { round ->
             handler.postDelayed({ syncNow() }, 120_000L * (round + 1))
         }

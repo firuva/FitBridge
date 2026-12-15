@@ -473,13 +473,58 @@ private fun SettingsCard(session: BandSession, canWrite: Boolean) {
 private fun WatchFaceCard(session: BandSession) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Циферблат", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Циферблат", style = MaterialTheme.typography.titleMedium)
+                TextButton(
+                    enabled = session.connected,
+                    onClick = { session.refreshFaceList() },
+                ) { Text("Обновить") }
+            }
             val face = session.currentFace
             if (face == null) {
                 EmptyHint()
             } else {
-                InfoRow("Текущий циферблат", "№${face.id}")
+                InfoRow("Текущий", "№${face.id}")
                 InfoRow("Стиль", face.sampler.toString())
+            }
+            val faces = session.faceList
+            if (faces == null) {
+                Text(
+                    "Список не загружен",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                HorizontalDivider()
+                faces.forEach { entry ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "№${entry.id} · стиль ${entry.sampler}",
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (entry.current) {
+                            Text(
+                                "Текущий",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            TextButton(
+                                enabled = session.connected,
+                                onClick = { session.applyFace(entry) },
+                            ) { Text("Выбрать") }
+                        }
+                    }
+                }
             }
         }
     }
