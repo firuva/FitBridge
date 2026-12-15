@@ -84,6 +84,12 @@ object BandMessages {
         val statusIndicator get() = values[18]
         val wristRight get() = values[20]
         val buttonRight get() = values[21]
+        val vibration get() = values[2]
+
+        /** Wearing position from the same byte as [wristRight]: 0 = left, 1 = right. */
+        val wristPosition get() = values[20]
+        val sleepMode get() = values[22]
+        val theatreMode get() = values[27]
     }
 
     /** Parses the FULL_SETTINGS reply; ids 5, 6, 14..18 are two-byte values. */
@@ -122,6 +128,29 @@ object BandMessages {
     fun setScreenTimeout(seconds: Int): ByteArray = byteArrayOf(
         0x07, 0x0E, (seconds and 0xFF).toByte(), ((seconds shr 8) and 0xFF).toByte(),
     )
+
+    /**
+     * Sleep mode on/off: message 11, param 22. The band expects a response-type
+     * header (`4B`), as Samsung sends mode state that way.
+     */
+    fun setSleepMode(on: Boolean): ByteArray =
+        byteArrayOf(0x4B, 0x16, if (on) 1 else 0)
+
+    /** Theatre mode on/off: message 13, param 27, response-type header `4D`. */
+    fun setTheatreMode(on: Boolean): ByteArray =
+        byteArrayOf(0x4D, 0x1B, if (on) 1 else 0)
+
+    /** Wrist position: message 10, param 20; 0 = left, 1 = right. */
+    fun setWristPosition(value: Int): ByteArray {
+        require(value in 0..1) { "wrist position must be 0 (left) or 1 (right)" }
+        return byteArrayOf(0x0A, 0x14, value.toByte())
+    }
+
+    /** Vibration intensity: message 3, param 2, one byte 0..3 (0 = off). */
+    fun setVibration(value: Int): ByteArray {
+        require(value in 0..3) { "vibration must be 0..3" }
+        return byteArrayOf(0x03, 0x02, value.toByte())
+    }
 
     // ---- Watch faces (service 6) ----
 
