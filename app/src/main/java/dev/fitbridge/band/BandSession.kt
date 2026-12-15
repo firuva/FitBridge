@@ -694,8 +694,9 @@ class BandSession(private val context: Context) {
     /** Last known coordinates from the system location manager, or null. */
     @SuppressLint("MissingPermission")
     private fun lastLocation(): Pair<Double, Double>? {
-        if (context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.ACCESS_COARSE_LOCATION,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) return null
         val manager = context.getSystemService(android.content.Context.LOCATION_SERVICE)
             as? android.location.LocationManager ?: return null

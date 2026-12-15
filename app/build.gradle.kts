@@ -1,7 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Release signing: the keystore lives outside the repo (see .gitignore).
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
 }
 
 android {
@@ -13,15 +21,28 @@ android {
         // Android 8.0+ so it runs on the Samsung J2 Core (Android 8.1, SDK 27).
         minSdk = 27
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+    }
+
+    signingConfigs {
+        if (keystoreProperties.isNotEmpty()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the APK can be installed on the test phone.
-            signingConfig = signingConfigs.getByName("debug")
+            // Signed with the release key when keystore.properties exists,
+            // otherwise with the debug key so the APK still installs.
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -36,6 +57,11 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        // Release builds run offline here; the lint artifact is not cached.
+        checkReleaseBuilds = false
     }
 }
 
