@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.fitbridge.ble.BandTransport
 import dev.fitbridge.notifications.Forwarder
+import dev.fitbridge.notifications.StatusNotification
 import dev.fitbridge.protocol.SaMessages
 import dev.fitbridge.session.ActivityGoals
 import dev.fitbridge.session.BandLanguage
@@ -349,6 +350,7 @@ class BandSession(private val context: Context) {
         transport = null
         connected = false
         status = "Отключено"
+        refreshStatusNotification()
     }
 
     /** Ask the band to push whatever health data it holds. */
@@ -388,6 +390,22 @@ class BandSession(private val context: Context) {
                 canReply = false,
             ),
         )
+    }
+
+    // ---- Status notification ----
+
+    /** Whether the persistent status notification is enabled. */
+    fun statusNotificationEnabled(): Boolean = StatusNotification.enabled(context)
+
+    /** Turns the persistent status notification on or off and refreshes it. */
+    fun setStatusNotification(enabled: Boolean) {
+        StatusNotification.setEnabled(context, enabled)
+        refreshStatusNotification()
+    }
+
+    /** Re-renders the status notification from the current state. */
+    fun refreshStatusNotification() {
+        StatusNotification.update(context, connected, battery, charging)
     }
 
     // ---- Band settings ----
@@ -535,6 +553,7 @@ class BandSession(private val context: Context) {
                     BandMessages.parseBattery(payload)?.let {
                         battery = it.percent
                         charging = it.charging
+                        refreshStatusNotification()
                     }
                     BandMessages.parseFullSettings(payload)?.let { bandSettings = it }
                 }
@@ -595,6 +614,7 @@ class BandSession(private val context: Context) {
         override fun onDisconnected() {
             connected = false
             status = "Отключено"
+            refreshStatusNotification()
         }
     }
 

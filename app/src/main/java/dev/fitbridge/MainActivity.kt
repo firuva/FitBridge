@@ -44,6 +44,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -98,6 +99,68 @@ private enum class Tab(val label: String) {
     LOG("Журнал"),
 }
 
+/**
+ * Bottom bar icon drawn as a simple vector path, so the app needs no icon
+ * dependency. Sizes are in a 24x24 viewport.
+ */
+@Composable
+private fun TabIcon(tab: Tab, selected: Boolean) {
+    val color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+    else MaterialTheme.colorScheme.onSurfaceVariant
+    val path = when (tab) {
+        // House.
+        Tab.HOME -> "M12 3 L21 11 H18 V20 H14 V15 H10 V20 H6 V11 H3 Z"
+        // Watch: rounded body with a strap.
+        Tab.BAND -> "M9 2 H15 V5 H9 Z M9 19 H15 V22 H9 Z M7 5 H17 A2 2 0 0 1 19 7 V17 " +
+            "A2 2 0 0 1 17 19 H7 A2 2 0 0 1 5 17 V7 A2 2 0 0 1 7 5 Z"
+        // List lines.
+        Tab.LOG -> "M4 6 H20 V8 H4 Z M4 11 H20 V13 H4 Z M4 16 H20 V18 H4 Z"
+    }
+    androidx.compose.foundation.Canvas(Modifier.size(24.dp)) {
+        val vector = androidx.compose.ui.graphics.vector.PathParser().parsePathString(path).toPath()
+        drawPath(vector, color = color)
+    }
+}
+
+@Composable
+private fun FitBridgeBottomBar(
+    tab: Tab,
+    onSelect: (Tab) -> Unit,
+    connected: Boolean,
+) {
+    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+        Tab.entries.forEach { entry ->
+            val selected = tab == entry
+            NavigationBarItem(
+                selected = selected,
+                onClick = { onSelect(entry) },
+                icon = {
+                    Box(contentAlignment = Alignment.TopEnd) {
+                        TabIcon(entry, selected)
+                        // Connection dot only on the band tab.
+                        if (entry == Tab.BAND) {
+                            Box(
+                                Modifier
+                                    .padding(top = 1.dp, end = 1.dp)
+                                    .size(8.dp)
+                                    .background(
+                                        if (connected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.error,
+                                        CircleShape,
+                                    ),
+                            )
+                        }
+                    }
+                },
+                label = { Text(entry.label, fontSize = 12.sp) },
+                colors = NavigationBarItemDefaults.colors(
+                    indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                ),
+            )
+        }
+    }
+}
+
 /** SharedPreferences file and key of the first-run wizard flag. */
 private const val ONBOARDING_PREFS = "fitbridge_onboarding"
 private const val ONBOARDING_DONE = "done"
@@ -134,26 +197,11 @@ private fun FitBridgeApp() {
     } else {
         Scaffold(
             bottomBar = {
-                NavigationBar {
-                    Tab.entries.forEach { entry ->
-                        NavigationBarItem(
-                            selected = tab == entry,
-                            onClick = { tab = entry },
-                            icon = {
-                                Box(
-                                    Modifier
-                                        .size(8.dp)
-                                        .background(
-                                            if (tab == entry) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.outline,
-                                            CircleShape,
-                                        ),
-                                )
-                            },
-                            label = { Text(entry.label) },
-                        )
-                    }
-                }
+                FitBridgeBottomBar(
+                    tab = tab,
+                    onSelect = { tab = it },
+                    connected = session.connected,
+                )
             },
         ) { padding ->
             Column(
@@ -1161,6 +1209,17 @@ private fun NotificationsCard(session: BandSession, canWrite: Boolean) {
                 enabled = canWrite,
                 onClick = { session.sendTestNotification() },
             ) { Text("Отправить тестовое уведомление") }
+            // Local state: the session stores the flag in prefs, which is not observable.
+            var statusNotify by remember { mutableStateOf(session.statusNotificationEnabled()) }
+            ToggleRow(
+                "Фоновое уведомление (подключение и заряд)",
+                statusNotify,
+                enabled = true,
+                onChange = {
+                    statusNotify = it
+                    session.setStatusNotification(it)
+                },
+            )
             Text(
                 "Чтобы пересылать уведомления, включите для FitBridge «Доступ к уведомлениям» " +
                     "в настройках Android.",
