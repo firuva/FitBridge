@@ -14,7 +14,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,7 +54,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.fitbridge.band.BandSession
@@ -193,32 +199,35 @@ private fun HomeTab(
                 }
             }
         } else {
-            if (pairedBand == null) {
-                Text(
-                    "Сопряжённые часы не найдены - подключите их в настройках Bluetooth Android.",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Button(
-                modifier = Modifier.fillMaxWidth(),
-                enabled = session.connected || pairedBand != null,
-                onClick = {
-                    if (session.connected) {
-                        session.disconnect()
-                    } else {
-                        pairedBand?.let { session.connect(it.address) }
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Подключение", style = MaterialTheme.typography.titleMedium)
+                    if (pairedBand == null) {
+                        EmptyHint(
+                            "Часы не найдены - сопрягите их в настройках Bluetooth Android",
+                        )
                     }
-                },
-            ) {
-                Text(if (session.connected) "Отключить" else "Подключить")
-            }
-            OutlinedButton(
-                modifier = Modifier.fillMaxWidth(),
-                enabled = ready,
-                onClick = { session.syncNow() },
-            ) {
-                Text("Синхронизировать")
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = session.connected || pairedBand != null,
+                        onClick = {
+                            if (session.connected) {
+                                session.disconnect()
+                            } else {
+                                pairedBand?.let { session.connect(it.address) }
+                            }
+                        },
+                    ) {
+                        Text(if (session.connected) "Отключить" else "Подключить")
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = ready,
+                        onClick = { session.syncNow() },
+                    ) {
+                        Text("Синхронизировать")
+                    }
+                }
             }
         }
     }
@@ -265,7 +274,7 @@ private fun StatusCard(
             session.peerInfo?.let { InfoRow("MTU", it.csdu.toString()) }
             Text(
                 session.status,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -294,21 +303,20 @@ private fun MetricsGrid(session: BandSession) {
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Text(value ?: "–", style = MaterialTheme.typography.titleLarge)
+                            Text(value ?: "–", style = MaterialTheme.typography.titleSmall)
                         }
                     }
                 }
             }
         }
-        if (metrics.all { it.second == null }) EmptyHint()
+        if (metrics.all { it.second == null }) EmptyHint(noDataHint(session.connected))
     }
 }
 
 /** Sleep stage breakdown with a proportional bar per stage. */
 @Composable
 private fun SleepStagesCard(session: BandSession) {
-    val stages = session.sleepStages ?: return
-    if (stages.isEmpty()) return
+    val stages = session.sleepStages.orEmpty()
     val total = stages.values.sum().coerceAtLeast(1)
     // Fixed order so the rows do not jump between packets; unknown kinds last.
     val order = listOf(Sleep.LIGHT, Sleep.DEEP, Sleep.REM, Sleep.AWAKE)
@@ -318,6 +326,10 @@ private fun SleepStagesCard(session: BandSession) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Стадии сна", style = MaterialTheme.typography.titleMedium)
+            if (rows.isEmpty()) {
+                EmptyHint(noDataHint(session.connected))
+                return@Column
+            }
             rows.forEach { (kind, minutes) ->
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
@@ -327,7 +339,7 @@ private fun SleepStagesCard(session: BandSession) {
                         Text(Sleep.stageName(kind), fontSize = 13.sp)
                         Text(
                             formatSleep(minutes),
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -382,7 +394,7 @@ private fun GoalsCard(session: BandSession) {
             }
             val goals = session.goals
             if (goals == null) {
-                EmptyHint("Нет данных")
+                EmptyHint(noDataHint(session.connected))
             } else {
                 InfoRow("Шаги", goals.steps?.toString() ?: "–")
                 InfoRow("Калории", goals.calories?.toString() ?: "–")
@@ -437,7 +449,7 @@ private fun MediaCard(
     }
 
     Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Медиа", style = MaterialTheme.typography.titleMedium)
             InfoRow("Сейчас играет", nowPlaying ?: "Нет данных")
             InfoRow(
@@ -451,11 +463,23 @@ private fun MediaCard(
             )
             VolumeRow(volume, volumeMax)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(enabled = hasMedia, onClick = unavailable) { Text("⏮") }
-                OutlinedButton(enabled = hasMedia, onClick = unavailable) {
-                    Text(if (playback == MediaMessages.Playback.PLAYING) "⏸" else "▶")
-                }
-                OutlinedButton(enabled = hasMedia, onClick = unavailable) { Text("⏭") }
+                OutlinedButton(
+                    modifier = Modifier.iconControl("Предыдущий трек"),
+                    enabled = hasMedia,
+                    onClick = unavailable,
+                ) { Text("⏮") }
+                OutlinedButton(
+                    modifier = Modifier.iconControl(
+                        if (playback == MediaMessages.Playback.PLAYING) "Пауза" else "Воспроизвести",
+                    ),
+                    enabled = hasMedia,
+                    onClick = unavailable,
+                ) { Text(if (playback == MediaMessages.Playback.PLAYING) "⏸" else "▶") }
+                OutlinedButton(
+                    modifier = Modifier.iconControl("Следующий трек"),
+                    enabled = hasMedia,
+                    onClick = unavailable,
+                ) { Text("⏭") }
             }
         }
     }
@@ -526,7 +550,7 @@ private fun MenuOrderCard(session: BandSession, canWrite: Boolean) {
     }
 
     Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -540,9 +564,11 @@ private fun MenuOrderCard(session: BandSession, canWrite: Boolean) {
             MenuOrderSection("Карточки", widgets, OrderCodecs.WIDGET_NAMES) { from, to ->
                 widgets = widgets?.let { move(it, from, to) }
             }
-            MenuOrderSection("Быстрая панель", quickPanel, OrderCodecs.QUICK_PANEL_NAMES) { from, to ->
-                quickPanel = quickPanel?.let { move(it, from, to) }
-            }
+            MenuOrderSection(
+                "Быстрая панель",
+                quickPanel,
+                OrderCodecs.QUICK_PANEL_NAMES,
+            ) { from, to -> quickPanel = quickPanel?.let { move(it, from, to) } }
             MenuOrderSection("Приложения", apps, OrderCodecs.APP_NAMES) { from, to ->
                 apps = apps?.let { move(it, from, to) }
             }
@@ -566,26 +592,42 @@ private fun MenuOrderSection(
     names: Map<Int, String>,
     onMove: (Int, Int) -> Unit,
 ) {
-    Text(title, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(title, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (items == null) {
         EmptyHint("Нет данных")
         return
     }
-    items.forEachIndexed { index, item ->
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "${index + 1}. ${names[item.id] ?: "Элемент №${item.id}"}",
-                fontSize = 13.sp,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(enabled = index > 0, onClick = { onMove(index, index - 1) }) {
-                Text("↑")
-            }
-            TextButton(enabled = index < items.lastIndex, onClick = { onMove(index, index + 1) }) {
-                Text("↓")
+    if (items.isEmpty()) {
+        EmptyHint("Список пуст")
+        return
+    }
+    CappedList(itemHeight = 40.dp, count = items.size) {
+        items.forEachIndexed { index, item ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${index + 1}. ${names[item.id] ?: "Элемент №${item.id}"}",
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    modifier = Modifier.iconControl("Выше: элемент ${index + 1}", minSize = 40.dp),
+                    enabled = index > 0,
+                    onClick = { onMove(index, index - 1) },
+                ) {
+                    Text("↑")
+                }
+                TextButton(
+                    modifier = Modifier.iconControl("Ниже: элемент ${index + 1}", minSize = 40.dp),
+                    enabled = index < items.lastIndex,
+                    onClick = { onMove(index, index + 1) },
+                ) {
+                    Text("↓")
+                }
             }
         }
     }
@@ -607,7 +649,7 @@ private fun SettingsCard(session: BandSession, canWrite: Boolean) {
             }
             val settings = session.bandSettings
             if (settings == null) {
-                EmptyHint()
+                EmptyHint(noDataHint(session.connected))
             } else {
                 val brightness = settings.brightness
                 Row(
@@ -618,17 +660,19 @@ private fun SettingsCard(session: BandSession, canWrite: Boolean) {
                     Column {
                         Text("Яркость", fontSize = 13.sp)
                         Text(
-                            brightness?.let { "$it из 10" } ?: "–",
+                            brightness?.let { "$it из 10" } ?: "Нет данных",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
+                            modifier = Modifier.iconControl("Уменьшить яркость"),
                             enabled = canWrite && brightness != null && brightness > 1,
                             onClick = { brightness?.let { session.setBrightness(it - 1) } },
                         ) { Text("−") }
                         OutlinedButton(
+                            modifier = Modifier.iconControl("Увеличить яркость"),
                             enabled = canWrite && brightness != null && brightness < 10,
                             onClick = { brightness?.let { session.setBrightness(it + 1) } },
                         ) { Text("+") }
@@ -674,42 +718,46 @@ private fun WatchFaceCard(session: BandSession) {
             }
             val face = session.currentFace
             if (face == null) {
-                EmptyHint()
+                EmptyHint(noDataHint(session.connected))
             } else {
                 InfoRow("Текущий", "№${face.id}")
                 InfoRow("Стиль", face.sampler.toString())
             }
             val faces = session.faceList
             if (faces == null) {
-                Text(
-                    "Список не загружен",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                EmptyHint("Список не загружен")
+            } else if (faces.isEmpty()) {
+                EmptyHint("Установленных циферблатов нет")
             } else {
                 HorizontalDivider()
-                faces.forEach { entry ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "№${entry.id} · стиль ${entry.sampler}",
-                            fontSize = 13.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (entry.current) {
+                CappedList(itemHeight = 40.dp, count = faces.size) {
+                    faces.forEach { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                "Текущий",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.primary,
+                                "№${entry.id} · стиль ${entry.sampler}",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                        } else {
-                            TextButton(
-                                enabled = session.connected,
-                                onClick = { session.applyFace(entry) },
-                            ) { Text("Выбрать") }
+                            if (entry.current) {
+                                Text(
+                                    "Текущий",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                TextButton(
+                                    enabled = session.connected,
+                                    onClick = { session.applyFace(entry) },
+                                ) { Text("Выбрать") }
+                            }
                         }
                     }
                 }
@@ -771,22 +819,30 @@ private fun QuickMessagesCard(session: BandSession, canWrite: Boolean) {
                 canWrite,
             ) { session.setQuickMessagesEnabled(it) }
             if (bandMessages == null) {
-                EmptyHint("Нет данных")
+                EmptyHint(noDataHint(session.connected))
             } else {
                 val rows = texts ?: bandMessages
-                rows.forEachIndexed { index, value ->
-                    OutlinedTextField(
-                        value = value,
-                        onValueChange = { updated ->
-                            texts = rows.toMutableList().also { it[index] = updated }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Ответ ${index + 1}") },
-                    )
+                if (rows.isEmpty()) {
+                    EmptyHint("Список ответов пуст")
+                } else {
+                    CappedList(itemHeight = 72.dp, count = rows.size) {
+                        rows.forEachIndexed { index, value ->
+                            OutlinedTextField(
+                                value = value,
+                                onValueChange = { updated ->
+                                    texts = rows.toMutableList().also { it[index] = updated }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = canWrite,
+                                label = { Text("Ответ ${index + 1}") },
+                                singleLine = true,
+                            )
+                        }
+                    }
                 }
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = rows.size < 20,
+                    enabled = canWrite && rows.size < 20,
                     onClick = { texts = rows + "" },
                 ) { Text("Добавить") }
                 Button(
@@ -828,7 +884,7 @@ private fun LogTab(session: BandSession, modifier: Modifier = Modifier) {
     LaunchedEffect(session.log.size) {
         if (session.log.isNotEmpty()) state.scrollToItem(session.log.lastIndex)
     }
-    Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         ReplyCard(logLines = session.log.size)
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -853,7 +909,7 @@ private fun LogTab(session: BandSession, modifier: Modifier = Modifier) {
                     .fillMaxWidth()
                     .padding(vertical = 24.dp),
                 contentAlignment = Alignment.Center,
-            ) { EmptyHint() }
+            ) { EmptyHint("Журнал пуст") }
         } else {
             LazyColumn(
                 state = state,
@@ -861,7 +917,7 @@ private fun LogTab(session: BandSession, modifier: Modifier = Modifier) {
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 items(session.log) { line ->
-                    Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    Text(line, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                 }
             }
         }
@@ -934,7 +990,7 @@ private fun InfoRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Text(label, fontSize = 12.sp, modifier = Modifier.weight(1f))
         Text(value, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -943,6 +999,40 @@ private fun InfoRow(label: String, value: String) {
 private fun EmptyHint(text: String = "Нет данных - подключитесь к часам") {
     Text(text, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
+
+/** Hint for a card without data: nudge to connect only when the band is away. */
+private fun noDataHint(connected: Boolean): String =
+    if (connected) "Нет данных" else "Нет данных - подключитесь к часам"
+
+/**
+ * At most [maxRows] rows are shown; longer lists scroll inside a fixed
+ * height so one long list cannot push the rest of the card away.
+ */
+@Composable
+private fun CappedList(
+    itemHeight: Dp,
+    count: Int,
+    maxRows: Int = 8,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+        if (count <= maxRows) {
+            Column(content = content)
+        } else {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(itemHeight * maxRows)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            content = content,
+        )
+    }
+}
+
+/** Touch target of at least [minSize] plus a spoken label for icon-only buttons. */
+private fun Modifier.iconControl(label: String, minSize: Dp = 48.dp): Modifier =
+    defaultMinSize(minWidth = minSize, minHeight = minSize)
+        .semantics { contentDescription = label }
 
 private fun formatSleep(minutes: Int): String {
     val hours = minutes / 60
