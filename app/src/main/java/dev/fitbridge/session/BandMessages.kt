@@ -8,8 +8,10 @@ import java.util.TimeZone
 /** Service (Samsung agent) ids used by the app. */
 object Services {
     const val OOBE = 1
+    const val WEATHER = 5
     const val WATCHFACE = 6
     const val NOTIFICATION = 7
+    const val MEDIA = 9
     const val HEALTH = 10
     const val SETTINGS = 11
 }

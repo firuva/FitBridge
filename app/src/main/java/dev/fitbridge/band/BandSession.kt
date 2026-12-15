@@ -13,12 +13,14 @@ import dev.fitbridge.session.BandMessages
 import dev.fitbridge.session.HealthChunkReceiver
 import dev.fitbridge.session.HealthMessages
 import dev.fitbridge.session.HealthPackets
+import dev.fitbridge.session.MediaMessages
 import dev.fitbridge.session.NotificationCodec
 import dev.fitbridge.session.NotificationIcons
 import dev.fitbridge.session.PedometerIntervals
 import dev.fitbridge.session.Services
 import dev.fitbridge.session.Sleep
 import dev.fitbridge.session.Vitals
+import dev.fitbridge.session.WeatherMessages
 import java.util.Calendar
 
 /**
@@ -72,6 +74,7 @@ class BandSession(private val context: Context) {
     private val icons = mutableMapOf<String, android.graphics.Bitmap>()
     private val iconChunker = NotificationCodec.IconChunker()
     private var iconGeneration = 0
+    private val mediaBridge = MediaBridge(context)
 
     private fun nextSequence(): Int {
         val sequence = notificationSequence
@@ -399,6 +402,8 @@ class BandSession(private val context: Context) {
                     }
                 }
                 Services.HEALTH -> handleHealth(t, payload)
+                Services.MEDIA -> handleMedia(t, payload)
+                Services.WEATHER -> handleWeather(t, payload)
             }
         }
 
@@ -456,6 +461,65 @@ class BandSession(private val context: Context) {
                         .build(),
                 )
         }
+    }
+
+    /** Band media requests (service 9): now-playing, transport keys, volume. */
+    private fun handleMedia(t: BandTransport, payload: ByteArray) {
+        val request = MediaMessages.requestId(payload)
+        if (request != null) {
+            when (request) {
+                MediaMessages.Request.METADATA -> {
+                    t.send(Services.MEDIA, MediaMessages.metadataResponse(mediaBridge.snapshot().metadata))
+                    append("Медиа: запрос метаданных")
+                }
+                MediaMessages.Request.PLAYBACK_STATE -> {
+                    t.send(Services.MEDIA, MediaMessages.playbackStateResponse(mediaBridge.snapshot().state))
+                    append("Медиа: запрос состояния")
+                }
+                MediaMessages.Request.VOLUME_CONTROL -> {
+                    val snapshot = mediaBridge.snapshot()
+                    t.send(Services.MEDIA, MediaMessages.volumeInfoResponse(snapshot.volume))
+                }
+                else -> append("Медиа: запрос $request")
+            }
+            return
+        }
+        val command = MediaMessages.parseCommand(payload, mediaBridge.isPlaying()) ?: return
+        append("Медиа: ${mediaBridge.execute(command)}")
+    }
+
+    /** Band weather requests (service 5): answer with the local forecast. */
+    private fun handleWeather(t: BandTransport, payload: ByteArray) {
+        when (WeatherMessages.parseRequest(payload)) {
+            WeatherMessages.Request.AddLocation -> {
+                append("Погода: часы просят текущее местоположение")
+                t.send(Services.WEATHER, WeatherMessages.weatherResponse(localForecast()))
+            }
+            WeatherMessages.Request.Refresh -> {
+                t.send(Services.WEATHER, WeatherMessages.weatherResponse(localForecast()))
+                append("Погода: прогноз отправлен")
+            }
+            null -> Unit
+        }
+    }
+
+    /** Placeholder forecast until a weather source is wired in. */
+    private fun localForecast(): WeatherMessages.Forecast {
+        val now = System.currentTimeMillis() / 1000
+        return WeatherMessages.Forecast(
+            current = WeatherMessages.Current(
+                temperatureC = 0,
+                condition = WeatherMessages.Condition.CLOUDY,
+            ),
+            daily = listOf(
+                WeatherMessages.Daily(
+                    epochSec = now,
+                    highC = 0,
+                    lowC = 0,
+                    condition = WeatherMessages.Condition.CLOUDY,
+                ),
+            ),
+        )
     }
 }
 
