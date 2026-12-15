@@ -139,9 +139,80 @@ object BandMessages {
     }
 
     /** Select face: `03 04 <id> 1D <sampler>`. */
-    fun selectFace(face: FaceId): ByteArray = byteArrayOf(
-        0x03, 0x04, face.id.toByte(), 0x1D, face.sampler.toByte(),
+    fun switchFace(id: Int, sampler: Int): ByteArray = byteArrayOf(
+        0x03, 0x04, id.toByte(), 0x1D, sampler.toByte(),
     )
+
+    fun selectFace(face: FaceId): ByteArray = switchFace(face.id, face.sampler)
+
+    data class FaceInfo(
+        val id: Int,
+        val sampler: Int,
+        val current: Boolean,
+        val name: String? = null,
+    )
+
+    /**
+     * Installed face list reply: `41 03 <count>` followed by one entry per
+     * face, each `18 <fieldCount>` and then `id value` pairs. WF_ID is 4,
+     * STYLE_ID/WF_SAMPLER_ID are 8/29, the current flag is 11, and 5/6/7/19
+     * (version/name/description/background) plus 17 (widget index) carry a
+     * length byte before their data. Returns null for anything malformed.
+     */
+    fun parseFaceList(payload: ByteArray): List<FaceInfo>? {
+        if (payload.size < 3) return null
+        val header = payload[0].toInt() and 0xFF
+        if (!SaMessages.isResponse(header) || SaMessages.messageId(header) != 1) return null
+        if ((payload[1].toInt() and 0xFF) != 3) return null
+        val count = payload[2].toInt() and 0xFF
+        if (count > 100) return null
+        val faces = mutableListOf<FaceInfo>()
+        var offset = 3
+        repeat(count) {
+            if (offset + 2 > payload.size) return null
+            if ((payload[offset].toInt() and 0xFF) != 0x18) return null
+            val fields = payload[offset + 1].toInt() and 0xFF
+            offset += 2
+            if (fields !in 1..32) return null
+            var id: Int? = null
+            var sampler: Int? = null
+            var current = false
+            var name: String? = null
+            val seen = mutableSetOf<Int>()
+            repeat(fields) {
+                if (offset + 2 > payload.size) return null
+                val field = payload[offset].toInt() and 0xFF
+                val value = payload[offset + 1].toInt() and 0xFF
+                offset += 2
+                if (!seen.add(field)) return null
+                when (field) {
+                    4 -> id = value
+                    8, 29 -> {
+                        if (sampler != null && sampler != value) return null
+                        sampler = value
+                    }
+                    11 -> {
+                        if (value !in 0..1) return null
+                        current = value == 1
+                    }
+                    5, 6, 7, 17, 19 -> {
+                        if (offset + value > payload.size) return null
+                        if (field == 6) {
+                            name = String(payload, offset, value, Charsets.UTF_8)
+                                .trimEnd('\u0000').trim().takeIf { it.isNotEmpty() }
+                        }
+                        offset += value
+                    }
+                    in 9..10, in 12..16, 18, 30 -> Unit
+                    else -> return null
+                }
+            }
+            faces += FaceInfo(id ?: return null, sampler ?: return null, current, name)
+        }
+        if (offset != payload.size) return null
+        if (faces.count { it.current } > 1) return null
+        return faces
+    }
 
     /** Battery level request (service 11, message id 2). */
     fun batteryRequest(): ByteArray =

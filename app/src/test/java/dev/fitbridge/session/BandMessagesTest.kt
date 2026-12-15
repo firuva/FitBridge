@@ -59,4 +59,44 @@ class BandMessagesTest {
             BandMessages.selectFace(BandMessages.FaceId(22, 3)),
         )
     }
+
+    @Test
+    fun parsesInstalledFaceList() {
+        // `41 03 <count>` then per face `18 <fields>` with WF_ID 4, STYLE_ID 8,
+        // current flag 11 and a length-prefixed name (6).
+        val payload = hex(
+            "410303" +
+                "1804041608030b010606416e616c6f67" +
+                "1803040508000b00" +
+                "1804040708020b0006074469676974616c",
+        )
+        val faces = BandMessages.parseFaceList(payload)!!
+        org.junit.Assert.assertEquals(
+            listOf(
+                BandMessages.FaceInfo(22, 3, current = true, name = "Analog"),
+                BandMessages.FaceInfo(5, 0, current = false, name = null),
+                BandMessages.FaceInfo(7, 2, current = false, name = "Digital"),
+            ),
+            faces,
+        )
+    }
+
+    @Test
+    fun switchFaceLayout() {
+        assertArrayEquals(hex("0304161d03"), BandMessages.switchFace(22, 3))
+    }
+
+    @Test
+    fun rejectsUnrelatedMessagesInFaceList() {
+        // Current-face reply, not the installed list.
+        org.junit.Assert.assertNull(BandMessages.parseFaceList(hex("4204161d03")))
+        // Request header instead of a response.
+        org.junit.Assert.assertNull(BandMessages.parseFaceList(hex("0103031804040508000b00")))
+        // Truncated entry.
+        org.junit.Assert.assertNull(BandMessages.parseFaceList(hex("4103011804")))
+        // Trailing garbage after the last entry.
+        org.junit.Assert.assertNull(
+            BandMessages.parseFaceList(hex("4103011803040508000b00ff")),
+        )
+    }
 }
