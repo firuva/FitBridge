@@ -70,6 +70,12 @@ class BandSession(private val context: Context) {
         private set
     var quickMessages by mutableStateOf<List<String>?>(null)
         private set
+    var widgetOrder by mutableStateOf<List<OrderCodecs.Item>?>(null)
+        private set
+    var quickPanelOrder by mutableStateOf<List<OrderCodecs.Item>?>(null)
+        private set
+    var appOrder by mutableStateOf<List<OrderCodecs.Item>?>(null)
+        private set
     private val quickMessagesEnabledState = mutableStateOf(false)
     val quickMessagesEnabled: Boolean
         get() = quickMessagesEnabledState.value
@@ -222,6 +228,10 @@ class BandSession(private val context: Context) {
 
         /** Quick replies service is not listed in [Services]. */
         private const val SERVICE_QUICK_MESSAGES = 18
+        /** Menu order services are not listed in [Services]. */
+        private const val SERVICE_WIDGETS = 15
+        private const val SERVICE_QUICK_PANEL = 19
+        private const val SERVICE_APPS = 24
     }
 
     /**
@@ -414,6 +424,37 @@ class BandSession(private val context: Context) {
         quickMessagesEnabledState.value = on
     }
 
+    // ---- Menu order ----
+
+    fun refreshMenuOrders() {
+        val t = transport ?: return
+        if (!connected) return
+        t.send(SERVICE_WIDGETS, OrderCodecs.widgetsRequest())
+        t.send(SERVICE_QUICK_PANEL, OrderCodecs.quickPanelRequest())
+        t.send(SERVICE_APPS, OrderCodecs.appsRequest())
+    }
+
+    fun saveWidgetOrder(items: List<OrderCodecs.Item>) {
+        val t = transport ?: return
+        if (!connected) return
+        t.send(SERVICE_WIDGETS, OrderCodecs.widgetsSet(items))
+        widgetOrder = items.mapIndexed { index, item -> item.copy(order = index + 1) }
+    }
+
+    fun saveQuickPanelOrder(items: List<OrderCodecs.Item>) {
+        val t = transport ?: return
+        if (!connected) return
+        t.send(SERVICE_QUICK_PANEL, OrderCodecs.quickPanelSet(items))
+        quickPanelOrder = items.mapIndexed { index, item -> item.copy(order = index + 1) }
+    }
+
+    fun saveAppOrder(ids: List<Int>) {
+        val t = transport ?: return
+        if (!connected) return
+        t.send(SERVICE_APPS, OrderCodecs.appsSet(ids))
+        appOrder = ids.mapIndexed { index, id -> OrderCodecs.Item(id, index + 1) }
+    }
+
     // ---- Watch faces ----
 
     /**
@@ -509,6 +550,15 @@ class BandSession(private val context: Context) {
                 SERVICE_QUICK_MESSAGES -> {
                     OrderCodecs.parseQuickMessages(payload)?.let { quickMessages = it }
                 }
+                SERVICE_WIDGETS -> {
+                    OrderCodecs.parseWidgets(payload)?.let { widgetOrder = it }
+                }
+                SERVICE_QUICK_PANEL -> {
+                    OrderCodecs.parseQuickPanel(payload)?.let { quickPanelOrder = it }
+                }
+                SERVICE_APPS -> {
+                    OrderCodecs.parseApps(payload)?.let { appOrder = it }
+                }
                 Services.HEALTH -> handleHealth(t, payload)
                 Services.MEDIA -> handleMedia(t, payload)
                 Services.WEATHER -> handleWeather(t, payload)
@@ -539,6 +589,7 @@ class BandSession(private val context: Context) {
         }, 900)
         handler.postDelayed({ refreshFaceList() }, 1200)
         handler.postDelayed({ refreshQuickMessages() }, 1500)
+        handler.postDelayed({ refreshMenuOrders() }, 1800)
         repeat(10) { round ->
             handler.postDelayed({ syncNow() }, 120_000L * (round + 1))
         }

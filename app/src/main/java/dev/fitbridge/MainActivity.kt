@@ -59,6 +59,7 @@ import dev.fitbridge.band.BandSession
 import dev.fitbridge.ble.BlePermissions
 import dev.fitbridge.notifications.Forwarder
 import dev.fitbridge.session.NotificationCodec
+import dev.fitbridge.session.OrderCodecs
 import dev.fitbridge.session.Sleep
 
 class MainActivity : ComponentActivity() {
@@ -405,6 +406,97 @@ private fun BandTab(session: BandSession, permissionOk: Boolean, modifier: Modif
         WatchFaceCard(session)
         NotificationsCard(session, canWrite)
         QuickMessagesCard(session, canWrite)
+        MenuOrderCard(session, canWrite)
+    }
+}
+
+@Composable
+private fun MenuOrderCard(session: BandSession, canWrite: Boolean) {
+    var widgets by remember { mutableStateOf<List<OrderCodecs.Item>?>(null) }
+    var quickPanel by remember { mutableStateOf<List<OrderCodecs.Item>?>(null) }
+    var apps by remember { mutableStateOf<List<OrderCodecs.Item>?>(null) }
+
+    LaunchedEffect(session.widgetOrder) {
+        session.widgetOrder?.let { widgets = it.sortedBy(OrderCodecs.Item::order) }
+    }
+    LaunchedEffect(session.quickPanelOrder) {
+        session.quickPanelOrder?.let { quickPanel = it.sortedBy(OrderCodecs.Item::order) }
+    }
+    LaunchedEffect(session.appOrder) {
+        session.appOrder?.let { apps = it.sortedBy(OrderCodecs.Item::order) }
+    }
+
+    fun move(items: List<OrderCodecs.Item>, from: Int, to: Int): List<OrderCodecs.Item> {
+        if (to !in items.indices) return items
+        return items.toMutableList().also { list ->
+            val item = list.removeAt(from)
+            list.add(to, item)
+        }.mapIndexed { index, item -> item.copy(order = index + 1) }
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Порядок меню", style = MaterialTheme.typography.titleMedium)
+                TextButton(enabled = session.connected, onClick = { session.refreshMenuOrders() }) {
+                    Text("Обновить")
+                }
+            }
+            MenuOrderSection("Карточки", widgets, OrderCodecs.WIDGET_NAMES) { from, to ->
+                widgets = widgets?.let { move(it, from, to) }
+            }
+            MenuOrderSection("Быстрая панель", quickPanel, OrderCodecs.QUICK_PANEL_NAMES) { from, to ->
+                quickPanel = quickPanel?.let { move(it, from, to) }
+            }
+            MenuOrderSection("Приложения", apps, OrderCodecs.APP_NAMES) { from, to ->
+                apps = apps?.let { move(it, from, to) }
+            }
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                enabled = canWrite && (widgets != null || quickPanel != null || apps != null),
+                onClick = {
+                    widgets?.let { session.saveWidgetOrder(it) }
+                    quickPanel?.let { session.saveQuickPanelOrder(it) }
+                    apps?.let { session.saveAppOrder(it.map(OrderCodecs.Item::id)) }
+                },
+            ) { Text("Сохранить") }
+        }
+    }
+}
+
+@Composable
+private fun MenuOrderSection(
+    title: String,
+    items: List<OrderCodecs.Item>?,
+    names: Map<Int, String>,
+    onMove: (Int, Int) -> Unit,
+) {
+    Text(title, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (items == null) {
+        EmptyHint("Нет данных")
+        return
+    }
+    items.forEachIndexed { index, item ->
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "${index + 1}. ${names[item.id] ?: "Элемент №${item.id}"}",
+                fontSize = 13.sp,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(enabled = index > 0, onClick = { onMove(index, index - 1) }) {
+                Text("↑")
+            }
+            TextButton(enabled = index < items.lastIndex, onClick = { onMove(index, index + 1) }) {
+                Text("↓")
+            }
+        }
     }
 }
 
