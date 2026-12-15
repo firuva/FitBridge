@@ -396,8 +396,15 @@ class BandSession(private val context: Context) {
         val t = transport ?: return
         t.send(Services.WATCHFACE, BandMessages.switchFace(face.id, face.sampler))
         append("Циферблат: выбор №${face.id} (стиль ${face.sampler})")
+        // Mark the choice locally right away and re-read both the current
+        // face and the list, so the list never shows a stale "current".
+        currentFace = BandMessages.FaceId(face.id, face.sampler)
+        faceList = faceList?.map {
+            it.copy(current = it.id == face.id && it.sampler == face.sampler)
+        }
         handler.postDelayed({
             transport?.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
+            refreshFaceList()
         }, 600)
     }
 
