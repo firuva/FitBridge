@@ -134,6 +134,8 @@ class BandSession(private val context: Context) {
             if (!connected) return
             val appId = appIdFor(pending.packageName)
             val sequence = nextSequence()
+            // Lets a reply from the band find the original notification.
+            Forwarder.register(pending.key, sequence)
             val iconUrl = "APP_ICON_$appId"
             if (!icons.containsKey(iconUrl)) appIcon(pending.packageName)?.let { icons[iconUrl] = it }
             // Mono icons cannot be fetched back by url: they go inline as param 7.
@@ -397,8 +399,12 @@ class BandSession(private val context: Context) {
                     NotificationCodec.parseAck(payload)?.let {
                         status = "Уведомление ${it.sequence}: ${if (it.accepted) "принято" else "отклонено"}"
                     }
-                    NotificationCodec.parseBandCommand(payload)?.let {
-                        append("Команда часов: $it")
+                    NotificationCodec.parseBandCommand(payload)?.let { command ->
+                        append("Команда часов: $command")
+                        // Replies go back to the app that posted the notification.
+                        if (command is NotificationCodec.BandCommand.Reply) {
+                            sink.reply(command.sequence, command.text)
+                        }
                     }
                 }
                 Services.HEALTH -> handleHealth(t, payload)
