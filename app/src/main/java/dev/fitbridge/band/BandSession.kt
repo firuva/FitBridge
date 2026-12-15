@@ -1,5 +1,6 @@
 package dev.fitbridge.band
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -22,6 +23,7 @@ import dev.fitbridge.session.Services
 import dev.fitbridge.session.Sleep
 import dev.fitbridge.session.Vitals
 import dev.fitbridge.session.WeatherMessages
+import dev.fitbridge.session.WeatherSource
 import java.util.Calendar
 
 /**
@@ -85,6 +87,7 @@ class BandSession(private val context: Context) {
     private val iconChunker = NotificationCodec.IconChunker()
     private var iconGeneration = 0
     private val mediaBridge = MediaBridge(context)
+    private val weatherSource = WeatherSource()
 
     private fun nextSequence(): Int {
         val sequence = notificationSequence
@@ -565,18 +568,59 @@ class BandSession(private val context: Context) {
         when (WeatherMessages.parseRequest(payload)) {
             WeatherMessages.Request.AddLocation -> {
                 append("Погода: часы просят текущее местоположение")
-                t.send(Services.WEATHER, WeatherMessages.weatherResponse(localForecast()))
+                sendForecast(t)
             }
             WeatherMessages.Request.Refresh -> {
-                t.send(Services.WEATHER, WeatherMessages.weatherResponse(localForecast()))
+                sendForecast(t)
                 append("Погода: прогноз отправлен")
             }
             null -> Unit
         }
     }
 
-    /** Placeholder forecast until a weather source is wired in. */
-    private fun localForecast(): WeatherMessages.Forecast {
+    /**
+     * Fetches the Open-Meteo forecast for the phone's last known location
+     * off the main thread and sends it to the band. Falls back to the
+     * placeholder when the location or the network is unavailable.
+     */
+    private fun sendForecast(t: BandTransport) {
+        val location = lastLocation()
+        if (location == null) {
+            t.send(Services.WEATHER, WeatherMessages.weatherResponse(placeholderForecast()))
+            append("Погода: местоположение неизвестно, отправлен плейсхолдер")
+            return
+        }
+        Thread {
+            val forecast = weatherSource.fetch(location.first, location.second)
+            handler.post {
+                if (forecast != null) {
+                    t.send(Services.WEATHER, WeatherMessages.weatherResponse(forecast))
+                    append("Погода: прогноз ${forecast.current.temperatureC} °C")
+                } else {
+                    t.send(Services.WEATHER, WeatherMessages.weatherResponse(placeholderForecast()))
+                    append("Погода: нет сети, отправлен плейсхолдер")
+                }
+            }
+        }.start()
+    }
+
+    /** Last known coordinates from the system location manager, or null. */
+    @SuppressLint("MissingPermission")
+    private fun lastLocation(): Pair<Double, Double>? {
+        if (context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return null
+        val manager = context.getSystemService(android.content.Context.LOCATION_SERVICE)
+            as? android.location.LocationManager ?: return null
+        val location = runCatching {
+            manager.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
+                ?: manager.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
+        }.getOrNull() ?: return null
+        return location.latitude to location.longitude
+    }
+
+    /** Placeholder forecast when the location or the network is unavailable. */
+    private fun placeholderForecast(): WeatherMessages.Forecast {
         val now = System.currentTimeMillis() / 1000
         return WeatherMessages.Forecast(
             current = WeatherMessages.Current(
