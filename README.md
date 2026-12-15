@@ -169,3 +169,15 @@ The listener binds after the phone restarts.
 ## License
 
 Proprietary: all rights reserved by the project owner, see [LICENSE](LICENSE).
+
+The source code is published in the main branch of this repository. You may
+**read and use it for non-commercial purposes** (personal study, hobby
+projects, non-commercial forks). **Commercial use is not allowed**, and
+**redistributing/publishing the code or a derivative without the owner's
+written consent is not allowed**. For any other use, ask the owner first.
+
+Исходный код опубликован в основной ветке репозитория. Код можно
+**использовать в некоммерческих целях** (личное изучение, хобби-проекты,
+некоммерческие форки). **Коммерческое использование запрещено**, и
+**публиковать код или его производные без письменного согласия владельца
+нельзя**. Для любого другого использования сначала спросите владельца.
