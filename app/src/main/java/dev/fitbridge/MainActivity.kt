@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -55,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.fitbridge.band.BandSession
 import dev.fitbridge.ble.BlePermissions
+import dev.fitbridge.notifications.Forwarder
 import dev.fitbridge.session.Sleep
 
 class MainActivity : ComponentActivity() {
@@ -583,6 +586,7 @@ private fun LogTab(session: BandSession, modifier: Modifier = Modifier) {
         if (session.log.isNotEmpty()) state.scrollToItem(session.log.lastIndex)
     }
     Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ReplyCard(logLines = session.log.size)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -617,6 +621,63 @@ private fun LogTab(session: BandSession, modifier: Modifier = Modifier) {
                     Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Replies to the newest forwarded notification from the phone UI.
+ *
+ * [Forwarder] is not observable, so it is re-read whenever the session log
+ * grows (a forward appends a line): that is what [logLines] is for.
+ */
+@Composable
+private fun ReplyCard(logLines: Int) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    val sequence = remember(logLines) { Forwarder.lastSequence() }
+    val key = remember(logLines) { Forwarder.lastKey() }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Ответы на уведомления", style = MaterialTheme.typography.titleMedium)
+            if (sequence == null) {
+                Text(
+                    "Нет пересланных уведомлений",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                InfoRow("Последнее уведомление", "№$sequence")
+                key?.let { InfoRow("Приложение", packageFromKey(it)) }
+            }
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Текст ответа") },
+                singleLine = true,
+            )
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                enabled = sequence != null && text.isNotBlank(),
+                onClick = {
+                    // Re-read: the notification may be gone since composition.
+                    val seq = Forwarder.lastSequence()
+                    val reply = text.trim()
+                    if (seq == null || reply.isEmpty()) {
+                        Toast.makeText(
+                            context,
+                            "Нет уведомления для ответа",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        Forwarder.get()?.reply(seq, reply)
+                        Toast.makeText(context, "Ответ отправлен", Toast.LENGTH_SHORT).show()
+                        text = ""
+                    }
+                },
+            ) { Text("Ответить на последнее") }
         }
     }
 }
@@ -657,3 +718,7 @@ private fun lineCountLabel(count: Int): String {
     }
     return "$count $word"
 }
+
+/** The package name inside a status-bar notification key ("0|pkg|id|tag|uid"). */
+private fun packageFromKey(key: String): String =
+    key.split('|').getOrNull(1)?.takeIf { it.isNotEmpty() } ?: key

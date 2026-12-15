@@ -80,6 +80,18 @@ object Forwarder {
     fun keyFor(sequence: Int): String? =
         synchronized(keysBySequence) { keysBySequence[sequence] }
 
+    /**
+     * The newest band sequence still mapped to a notification, or null when
+     * nothing was forwarded. Sequences are handed out in increasing order
+     * (the counter wraps only after [Int.MAX_VALUE]), so the largest one is
+     * the last.
+     */
+    fun lastSequence(): Int? =
+        synchronized(keysBySequence) { keysBySequence.keys.maxOrNull() }
+
+    /** The notification key that [lastSequence] answers, if any. */
+    fun lastKey(): String? = lastSequence()?.let { keyFor(it) }
+
     /** Forgets a notification (all its sequences) once it is dismissed. */
     fun forget(key: String) {
         synchronized(keysBySequence) {
