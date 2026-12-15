@@ -18,6 +18,7 @@ import dev.fitbridge.session.HealthPackets
 import dev.fitbridge.session.MediaMessages
 import dev.fitbridge.session.NotificationCodec
 import dev.fitbridge.session.NotificationIcons
+import dev.fitbridge.session.OrderCodecs
 import dev.fitbridge.session.PedometerIntervals
 import dev.fitbridge.session.Services
 import dev.fitbridge.session.Sleep
@@ -67,6 +68,11 @@ class BandSession(private val context: Context) {
     /** Installed faces from the last list reply; null until one arrives. */
     var faceList by mutableStateOf<List<BandMessages.FaceInfo>?>(null)
         private set
+    var quickMessages by mutableStateOf<List<String>?>(null)
+        private set
+    private val quickMessagesEnabledState = mutableStateOf(false)
+    val quickMessagesEnabled: Boolean
+        get() = quickMessagesEnabledState.value
     var log by mutableStateOf(listOf<String>())
         private set
 
@@ -213,6 +219,9 @@ class BandSession(private val context: Context) {
 
         /** Key of the last used notification sequence in the prefs file. */
         const val KEY_SEQUENCE = "sequence"
+
+        /** Quick replies service is not listed in [Services]. */
+        private const val SERVICE_QUICK_MESSAGES = 18
     }
 
     /**
@@ -382,6 +391,29 @@ class BandSession(private val context: Context) {
         }, 600)
     }
 
+    // ---- Quick replies ----
+
+    fun refreshQuickMessages() {
+        val t = transport ?: return
+        if (!connected) return
+        t.send(SERVICE_QUICK_MESSAGES, byteArrayOf(0x00))
+    }
+
+    fun saveQuickMessages(texts: List<String>) {
+        val t = transport ?: return
+        if (!connected) return
+        val limited = texts.take(20)
+        t.send(SERVICE_QUICK_MESSAGES, OrderCodecs.quickMessagesSet(limited))
+        quickMessages = limited
+    }
+
+    fun setQuickMessagesEnabled(on: Boolean) {
+        val t = transport ?: return
+        if (!connected) return
+        t.send(SERVICE_QUICK_MESSAGES, OrderCodecs.quickMessagesEnabled(on))
+        quickMessagesEnabledState.value = on
+    }
+
     // ---- Watch faces ----
 
     /**
@@ -474,6 +506,9 @@ class BandSession(private val context: Context) {
                         }
                     }
                 }
+                SERVICE_QUICK_MESSAGES -> {
+                    OrderCodecs.parseQuickMessages(payload)?.let { quickMessages = it }
+                }
                 Services.HEALTH -> handleHealth(t, payload)
                 Services.MEDIA -> handleMedia(t, payload)
                 Services.WEATHER -> handleWeather(t, payload)
@@ -503,6 +538,7 @@ class BandSession(private val context: Context) {
             transport?.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
         }, 900)
         handler.postDelayed({ refreshFaceList() }, 1200)
+        handler.postDelayed({ refreshQuickMessages() }, 1500)
         repeat(10) { round ->
             handler.postDelayed({ syncNow() }, 120_000L * (round + 1))
         }

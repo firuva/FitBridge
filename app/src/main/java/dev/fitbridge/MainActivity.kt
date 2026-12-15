@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import dev.fitbridge.band.BandSession
 import dev.fitbridge.ble.BlePermissions
 import dev.fitbridge.notifications.Forwarder
+import dev.fitbridge.session.NotificationCodec
 import dev.fitbridge.session.Sleep
 
 class MainActivity : ComponentActivity() {
@@ -403,6 +404,7 @@ private fun BandTab(session: BandSession, permissionOk: Boolean, modifier: Modif
         SettingsCard(session, canWrite)
         WatchFaceCard(session)
         NotificationsCard(session, canWrite)
+        QuickMessagesCard(session, canWrite)
     }
 }
 
@@ -556,6 +558,64 @@ private fun NotificationsCard(session: BandSession, canWrite: Boolean) {
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun QuickMessagesCard(session: BandSession, canWrite: Boolean) {
+    val bandMessages = session.quickMessages
+    var texts by remember { mutableStateOf<List<String>?>(null) }
+    LaunchedEffect(bandMessages) {
+        if (bandMessages != null) texts = bandMessages
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Быстрые ответы", style = MaterialTheme.typography.titleMedium)
+                TextButton(enabled = canWrite, onClick = { session.refreshQuickMessages() }) {
+                    Text("Обновить")
+                }
+            }
+            ToggleRow(
+                "Включены",
+                session.quickMessagesEnabled,
+                canWrite,
+            ) { session.setQuickMessagesEnabled(it) }
+            if (bandMessages == null) {
+                EmptyHint("Нет данных")
+            } else {
+                val rows = texts ?: bandMessages
+                rows.forEachIndexed { index, value ->
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { updated ->
+                            texts = rows.toMutableList().also { it[index] = updated }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Ответ ${index + 1}") },
+                    )
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = rows.size < 20,
+                    onClick = { texts = rows + "" },
+                ) { Text("Добавить") }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = canWrite,
+                    onClick = {
+                        session.saveQuickMessages(rows.map {
+                            NotificationCodec.truncateUtf8(it, 120)
+                        })
+                    },
+                ) { Text("Сохранить") }
+            }
         }
     }
 }
