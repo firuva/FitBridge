@@ -8,6 +8,20 @@
 
 **Русский** | [English](#english)
 
+> ⚠️ **ВНИМАНИЕ / ATTENTION**
+>
+> **🇷🇺 Русский**
+> - Проект **сделан с помощью ИИ**: весь код написан и оптимизирован ИИ-агентом.
+> - **Интерфейс может меняться** в дальнейших версиях.
+> - Всё, что опубликовано в этой ветке, — **ознакомительный процесс**: автору было просто нечем заняться :)
+> - **Код можно использовать в некоммерческих целях.** Коммерческое использование, а также публикация кода или производных без письменного согласия владельца **запрещены**.
+>
+> **🇬🇧 English**
+> - This project is **made with AI**: all code was written and optimized by an AI agent.
+> - The **UI may change** in later versions.
+> - Everything published in this branch is for **familiarisation**: the author simply had nothing else to do :)
+> - **The code may be used for non-commercial purposes.** Commercial use, and publishing the code or derivatives without the owner's written consent, are **not allowed**.
+
 Своё, независимое от чужого кода Android-приложение для часов **Samsung Galaxy Fit 3 (SM-R390)**, написанное с нуля по документированным фактам протокола. Цель проекта - полный компаньон вместо фирменного Samsung Wearable на старых телефонах (проверено на Samsung J2 Core, Android 8.1, minSdk 27).
 
 > Проект не использует и не копирует код других компаньон-приложений. Протокол изучен самостоятельно на реальных часах с прошивкой `R390XXU0AZA3`.
