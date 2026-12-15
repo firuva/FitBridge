@@ -11,6 +11,7 @@ import dev.fitbridge.ble.BandTransport
 import dev.fitbridge.notifications.Forwarder
 import dev.fitbridge.protocol.SaMessages
 import dev.fitbridge.session.ActivityGoals
+import dev.fitbridge.session.BandLanguage
 import dev.fitbridge.session.BandMessages
 import dev.fitbridge.session.HealthChunkReceiver
 import dev.fitbridge.session.HealthMessages
@@ -85,6 +86,9 @@ class BandSession(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private var transport: BandTransport? = null
     private var healthSequence = 0
+
+    /** Choices from onboarding that apply on the next connect (clock style). */
+    private val settingsPrefs = context.getSharedPreferences("fitbridge_settings", Context.MODE_PRIVATE)
 
     /**
      * Notification state survives process restarts: the band keys
@@ -225,6 +229,9 @@ class BandSession(private val context: Context) {
 
         /** Key of the last used notification sequence in the prefs file. */
         const val KEY_SEQUENCE = "sequence"
+
+        /** Clock style picked during onboarding, used by the next connect. */
+        const val KEY_TIME_24H = "time_24h"
 
         /** Quick replies service is not listed in [Services]. */
         private const val SERVICE_QUICK_MESSAGES = 18
@@ -401,6 +408,17 @@ class BandSession(private val context: Context) {
         }, 600)
     }
 
+    /** Sends the band language (Settings id 1, param 4); no-op when disconnected. */
+    fun sendBandLanguage(localeId: Int) {
+        transport?.send(Services.SETTINGS, BandLanguage.languageMessage(localeId))
+        append("Язык часов: $localeId")
+    }
+
+    /** Remembers the clock style for the next connect (OOBE InitSettings). */
+    fun set24HourFormat(on: Boolean) {
+        settingsPrefs.edit().putBoolean(KEY_TIME_24H, on).apply()
+    }
+
     // ---- Quick replies ----
 
     fun refreshQuickMessages() {
@@ -504,7 +522,12 @@ class BandSession(private val context: Context) {
                         firmware = BandMessages.firmwareFromWatchInfo(payload)
                         t.send(Services.OOBE, BandMessages.deviceStatus())
                     }
-                    0x42 -> t.send(Services.OOBE, BandMessages.initSettings())
+                    0x42 -> t.send(
+                        Services.OOBE,
+                        BandMessages.initSettings(
+                            is24Hour = settingsPrefs.getBoolean(KEY_TIME_24H, true),
+                        ),
+                    )
                     0x43 -> t.send(Services.OOBE, BandMessages.userAgreement())
                     0x44 -> onSetupComplete(t)
                 }

@@ -4,13 +4,18 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationManagerCompat
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +35,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -39,6 +46,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -61,13 +69,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.fitbridge.band.BandSession
 import dev.fitbridge.ble.BlePermissions
 import dev.fitbridge.notifications.Forwarder
+import dev.fitbridge.session.BandLanguage
 import dev.fitbridge.session.MediaMessages
 import dev.fitbridge.session.NotificationCodec
 import dev.fitbridge.session.OrderCodecs
 import dev.fitbridge.session.Sleep
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,6 +98,10 @@ private enum class Tab(val label: String) {
     LOG("Журнал"),
 }
 
+/** SharedPreferences file and key of the first-run wizard flag. */
+private const val ONBOARDING_PREFS = "fitbridge_onboarding"
+private const val ONBOARDING_DONE = "done"
+
 @Composable
 private fun FitBridgeApp() {
     val context = LocalContext.current
@@ -97,49 +113,68 @@ private fun FitBridgeApp() {
     ) { permissionTick++ }
     val permissionsOk = remember(permissionTick) { BlePermissions.granted(context) }
     val pairedBand = remember(permissionsOk) { findPairedBand(context) }
+    val onboardingPrefs = remember {
+        context.getSharedPreferences(ONBOARDING_PREFS, Context.MODE_PRIVATE)
+    }
+    var onboardingDone by remember {
+        mutableStateOf(onboardingPrefs.getBoolean(ONBOARDING_DONE, false))
+    }
 
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                Tab.entries.forEach { entry ->
-                    NavigationBarItem(
-                        selected = tab == entry,
-                        onClick = { tab = entry },
-                        icon = {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .background(
-                                        if (tab == entry) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.outline,
-                                        CircleShape,
-                                    ),
-                            )
-                        },
-                        label = { Text(entry.label) },
-                    )
+    if (!onboardingDone) {
+        OnboardingWizard(
+            session = session,
+            pairedBand = pairedBand,
+            permissionsOk = permissionsOk,
+            requestPermissions = { permissionLauncher.launch(BlePermissions.required()) },
+            onFinish = {
+                onboardingPrefs.edit().putBoolean(ONBOARDING_DONE, true).apply()
+                onboardingDone = true
+            },
+        )
+    } else {
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    Tab.entries.forEach { entry ->
+                        NavigationBarItem(
+                            selected = tab == entry,
+                            onClick = { tab = entry },
+                            icon = {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .background(
+                                            if (tab == entry) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.outline,
+                                            CircleShape,
+                                        ),
+                                )
+                            },
+                            label = { Text(entry.label) },
+                        )
+                    }
                 }
-            }
-        },
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-        ) {
-            Text("FitBridge", style = MaterialTheme.typography.headlineSmall)
-            when (tab) {
-                Tab.HOME -> HomeTab(
-                    session = session,
-                    permissionsOk = permissionsOk,
-                    requestPermissions = {
-                        permissionLauncher.launch(BlePermissions.required())
-                    },
-                    pairedBand = pairedBand,
-                )
-                Tab.BAND -> BandTab(session, permissionOk = permissionsOk)
-                Tab.LOG -> LogTab(session)
+            },
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text("FitBridge", style = MaterialTheme.typography.headlineSmall)
+                when (tab) {
+                    Tab.HOME -> HomeTab(
+                        session = session,
+                        permissionsOk = permissionsOk,
+                        requestPermissions = {
+                            permissionLauncher.launch(BlePermissions.required())
+                        },
+                        pairedBand = pairedBand,
+                    )
+                    Tab.BAND -> BandTab(session, permissionOk = permissionsOk)
+                    Tab.LOG -> LogTab(session)
+                }
             }
         }
     }
@@ -156,6 +191,349 @@ private fun findPairedBand(context: Context): BluetoothDevice? = runCatching {
         it.name?.contains("Fit3") == true || it.name?.contains("Galaxy Fit") == true
     }
 }.getOrNull()
+
+// ---- Первый запуск ----
+
+private enum class WizardStep {
+    WELCOME,
+    PERMISSIONS,
+    CONNECT,
+    NOTIFICATIONS,
+    BAND,
+    DONE,
+}
+
+/** Languages offered in the wizard: label plus the tag [BandLanguage] resolves. */
+private data class BandLanguageOption(val label: String, val tag: String)
+
+private val bandLanguageOptions = listOf(
+    BandLanguageOption("Русский", "ru"),
+    BandLanguageOption("English", "en"),
+    BandLanguageOption("Deutsch", "de"),
+    BandLanguageOption("Français", "fr"),
+    BandLanguageOption("Español", "es"),
+    BandLanguageOption("Polski", "pl"),
+    BandLanguageOption("Українська", "uk"),
+    BandLanguageOption("Türkçe", "tr"),
+)
+
+/** Notification access is granted through the secure setting and a reboot. */
+private const val ADB_NOTIFICATION_ACCESS =
+    "adb shell settings put secure enabled_notification_listeners " +
+        "dev.fitbridge/dev.fitbridge.notifications.FitNotificationListener"
+
+@Composable
+private fun OnboardingWizard(
+    session: BandSession,
+    pairedBand: BluetoothDevice?,
+    permissionsOk: Boolean,
+    requestPermissions: () -> Unit,
+    onFinish: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val steps = WizardStep.entries
+    var step by remember { mutableStateOf(WizardStep.WELCOME) }
+    val index = steps.indexOf(step)
+    var languageTag by remember {
+        mutableStateOf(
+            bandLanguageOptions.firstOrNull { it.tag == Locale.getDefault().language }?.tag
+                ?: bandLanguageOptions.first().tag,
+        )
+    }
+    var is24Hour by remember {
+        mutableStateOf(
+            BandLanguage.is24Hour(
+                Settings.System.getString(context.contentResolver, Settings.System.TIME_12_24),
+            ),
+        )
+    }
+
+    // Leaves the watches step by applying its choices, and finishes on the last one.
+    val advance = {
+        when (step) {
+            WizardStep.BAND -> {
+                if (session.connected) {
+                    session.sendBandLanguage(BandLanguage.localeId(languageTag))
+                }
+                // The clock style goes out in OOBE InitSettings on the next connect.
+                session.set24HourFormat(is24Hour)
+            }
+            WizardStep.DONE -> onFinish()
+            else -> Unit
+        }
+        if (step != WizardStep.DONE) step = steps[index + 1]
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .padding(16.dp),
+    ) {
+        Column(Modifier.fillMaxSize().padding(12.dp)) {
+            Text(
+                "Шаг ${index + 1} из ${steps.size}",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            LinearProgressIndicator(
+                progress = { (index + 1f) / steps.size },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (step) {
+                    WizardStep.WELCOME -> WelcomeStep()
+                    WizardStep.PERMISSIONS -> PermissionsStep(permissionsOk, requestPermissions)
+                    WizardStep.CONNECT -> ConnectStep(
+                        session = session,
+                        pairedBand = pairedBand,
+                        onSkip = advance,
+                    )
+                    WizardStep.NOTIFICATIONS -> NotificationsStep(onSkip = advance)
+                    WizardStep.BAND -> BandSetupStep(
+                        languageTag = languageTag,
+                        onLanguage = { languageTag = it },
+                        is24Hour = is24Hour,
+                        on24Hour = { is24Hour = it },
+                    )
+                    WizardStep.DONE -> SummaryStep(
+                        session = session,
+                        pairedBand = pairedBand,
+                        permissionsOk = permissionsOk,
+                        languageLabel = bandLanguageOptions.first { it.tag == languageTag }.label,
+                        is24Hour = is24Hour,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (index > 0) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = { step = steps[index - 1] },
+                    ) { Text("Назад") }
+                }
+                Button(
+                    modifier = Modifier.weight(1f),
+                    onClick = advance,
+                ) {
+                    Text(
+                        when (step) {
+                            WizardStep.WELCOME -> "Начать"
+                            WizardStep.DONE -> "Завершить"
+                            else -> "Далее"
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WelcomeStep() {
+    Text("FitBridge", style = MaterialTheme.typography.headlineSmall)
+    Text(
+        "FitBridge соединяет телефон с фитнес-браслетом Samsung Galaxy Fit3: показывает шаги, " +
+            "пульс, сон и цели активности, настраивает циферблаты, яркость и быстрые ответы, " +
+            "а также пересылает уведомления на часы.",
+        fontSize = 14.sp,
+    )
+    Text(
+        "Проект сделан с помощью ИИ.",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Text(
+        "Мастер первого запуска поможет выдать разрешения, подключить часы, включить " +
+            "уведомления и выбрать язык часов.",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun PermissionsStep(permissionsOk: Boolean, requestPermissions: () -> Unit) {
+    Text("Разрешения", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Для поиска и подключения часов приложению нужен доступ к Bluetooth.",
+        fontSize = 13.sp,
+    )
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        Text(
+            "На Android 11 и ниже Bluetooth требует разрешения на геолокацию " +
+                "(ACCESS_FINE_LOCATION). Приложение использует её только для поиска часов, " +
+                "а не для отслеживания.",
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    InfoRow("Bluetooth", if (permissionsOk) "разрешён" else "не разрешён")
+    Button(
+        modifier = Modifier.fillMaxWidth(),
+        enabled = !permissionsOk,
+        onClick = requestPermissions,
+    ) { Text(if (permissionsOk) "Разрешено" else "Разрешить") }
+}
+
+@Composable
+private fun ConnectStep(session: BandSession, pairedBand: BluetoothDevice?, onSkip: () -> Unit) {
+    val connecting = session.connected && session.peerInfo == null
+    Text("Подключение", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Сначала сопрягите часы в настройках Bluetooth Android, затем подключите их здесь.",
+        fontSize = 13.sp,
+    )
+    if (pairedBand == null) {
+        EmptyHint("Часы не найдены - сопрягите их в настройках Bluetooth Android")
+    } else {
+        Text("Найдены часы: ${pairedBand.name} · ${pairedBand.address}", fontSize = 13.sp)
+    }
+    InfoRow(
+        "Статус",
+        when {
+            connecting -> "Подключение…"
+            session.connected -> "Подключено"
+            else -> "Не подключено"
+        },
+    )
+    Text(
+        session.status,
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Button(
+        modifier = Modifier.fillMaxWidth(),
+        enabled = pairedBand != null && !session.connected,
+        onClick = { pairedBand?.let { session.connect(it.address) } },
+    ) { Text("Подключить") }
+    if (session.connected) {
+        OutlinedButton(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { session.disconnect() },
+        ) { Text("Отключить") }
+    }
+    TextButton(onClick = onSkip) { Text("Пропустить") }
+}
+
+@Composable
+private fun NotificationsStep(onSkip: () -> Unit) {
+    val context = LocalContext.current
+    fun listenerEnabled() = NotificationManagerCompat.getEnabledListenerPackages(context)
+        .contains(context.packageName)
+    var enabled by remember { mutableStateOf(listenerEnabled()) }
+    // Re-check after returning from the system settings page.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { enabled = listenerEnabled() }
+    Text("Уведомления", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Чтобы пересылать уведомления и быстрые ответы на часы, Android должен разрешить " +
+            "FitBridge доступ к уведомлениям.",
+        fontSize = 13.sp,
+    )
+    InfoRow("Доступ", if (enabled) "включён" else "выключен")
+    Text(
+        "На некоторых телефонах (например, Samsung J2 Core) страница настроек недоступна. " +
+            "Включите доступ командой adb и перезагрузите телефон:",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    SelectionContainer {
+        Text(
+            ADB_NOTIFICATION_ACCESS,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+        )
+    }
+    Button(
+        modifier = Modifier.fillMaxWidth(),
+        onClick = {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }.onFailure {
+                Toast.makeText(
+                    context,
+                    "Настройки уведомлений недоступны на этом телефоне",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        },
+    ) { Text("Открыть настройки") }
+    TextButton(onClick = onSkip) { Text("Пропустить") }
+}
+
+@Composable
+private fun BandSetupStep(
+    languageTag: String,
+    onLanguage: (String) -> Unit,
+    is24Hour: Boolean,
+    on24Hour: (Boolean) -> Unit,
+) {
+    Text("Часы", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Язык интерфейса часов отправится им сразу, если они подключены. Формат времени " +
+            "применится при следующем подключении.",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    bandLanguageOptions.forEach { option ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onLanguage(option.tag) },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(
+                selected = languageTag == option.tag,
+                onClick = { onLanguage(option.tag) },
+            )
+            Text(option.label, fontSize = 14.sp)
+        }
+    }
+    HorizontalDivider()
+    ToggleRow("24-часовой формат", is24Hour, enabled = true, onChange = on24Hour)
+}
+
+@Composable
+private fun SummaryStep(
+    session: BandSession,
+    pairedBand: BluetoothDevice?,
+    permissionsOk: Boolean,
+    languageLabel: String,
+    is24Hour: Boolean,
+) {
+    Text("Готово", style = MaterialTheme.typography.titleMedium)
+    Text("FitBridge настроен. Итоги:", fontSize = 13.sp)
+    InfoRow("Bluetooth", if (permissionsOk) "разрешён" else "не разрешён")
+    InfoRow(
+        "Часы",
+        when {
+            session.connected -> "подключены"
+            pairedBand != null -> "найдены: ${pairedBand.name}"
+            else -> "не найдены"
+        },
+    )
+    InfoRow("Язык часов", languageLabel)
+    InfoRow("Формат времени", if (is24Hour) "24 часа" else "12 часов")
+    Text(
+        "Всё это можно изменить позже на вкладках «Главная» и «Браслет».",
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
 
 // ---- Главная ----
 
