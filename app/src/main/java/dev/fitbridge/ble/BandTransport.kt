@@ -56,6 +56,9 @@ class BandTransport(
         /** Pause between writes when the band does not acknowledge them. */
         private const val WRITE_INTERVAL_MS = 250L
 
+        /** A write whose GATT callback never arrives must not stall the queue. */
+        private const val WRITE_TIMEOUT_MS = 5_000L
+
         /** Smallest useful ATT MTU: the capability reply alone is 105 bytes. */
         private const val MIN_ATT_MTU = 108
     }
@@ -69,6 +72,7 @@ class BandTransport(
     private var transportMtu = 500
     private var ready = false
     private var writeInFlight = false
+    private var writeGeneration = 0
     private var acknowledgedWrites = false
 
     // Incoming message reassembly (one message at a time).
@@ -87,6 +91,9 @@ class BandTransport(
         lastAddress = address
         val device: BluetoothDevice = manager.adapter.getRemoteDevice(address)
         listener.onLog("Connecting to $address")
+        // Tear the previous connection down completely: closing a GATT while
+        // it is still connecting leaves its callbacks racing the new one.
+        gatt?.disconnect()
         gatt?.close()
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
     }
@@ -97,6 +104,8 @@ class BandTransport(
         lastAddress = null
         reconnectScheduled = false
         ready = false
+        writeGeneration++
+        writeInFlight = false
         writeQueue.clear()
         gatt?.disconnect()
         gatt?.close()
@@ -125,7 +134,11 @@ class BandTransport(
             listener.onLog("Not ready, dropping message for service $service")
             return
         }
-        val frames = SapFraming.fragment(service, message, transportMtu)
+        val frames = runCatching { SapFraming.fragment(service, message, transportMtu) }
+            .getOrElse {
+                listener.onLog("Cannot frame message for service $service: ${it.message}")
+                return
+            }
         android.util.Log.i(
             TAG,
             "TX svc=$service ${message.joinToString(" ") { String.format("%02x", it.toInt() and 0xFF) }}",
@@ -154,7 +167,10 @@ class BandTransport(
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             listener.onLog("MTU changed: $mtu (status $status)")
             if (status == BluetoothGatt.GATT_SUCCESS && mtu < MIN_ATT_MTU) {
-                listener.onLog("ATT MTU too small ($mtu < $MIN_ATT_MTU)")
+                // Too small for the 105-byte capability frame: give up cleanly
+                // so the reconnect logic starts over instead of a dead link.
+                listener.onLog("ATT MTU too small ($mtu < $MIN_ATT_MTU), disconnecting")
+                g.disconnect()
                 return
             }
             g.discoverServices()
@@ -220,6 +236,9 @@ class BandTransport(
             status: Int,
         ) {
             writeInFlight = false
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                listener.onLog("Write status $status")
+            }
             // Acknowledged writes advance on the ack; unacknowledged ones need
             // a fixed pace so the band is not flooded.
             val delay = if (acknowledgedWrites) 0L else WRITE_INTERVAL_MS
@@ -314,6 +333,17 @@ class BandTransport(
         val frame = synchronized(writeQueue) { writeQueue.poll() } ?: return
 
         writeInFlight = true
+        writeGeneration++
+        val generation = writeGeneration
+        // If the stack never calls back (seen on old phones), free the queue
+        // so the next frame can go instead of stalling forever.
+        handler.postDelayed({
+            if (writeInFlight && generation == writeGeneration) {
+                writeInFlight = false
+                listener.onLog("Write callback timed out")
+                drainQueue()
+            }
+        }, WRITE_TIMEOUT_MS)
         val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val writeType = if (characteristic.properties and
                 BluetoothGattCharacteristic.PROPERTY_WRITE != 0
