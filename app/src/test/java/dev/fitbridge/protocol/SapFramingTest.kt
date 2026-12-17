@@ -53,9 +53,18 @@ class SapFramingTest {
             } else {
                 assertEquals(SapFraming.KIND_CONTINUE, parsed.kind)
             }
+            assertEquals(index, parsed.fragment)
             parsed.payload.forEach { rebuilt.add(it) }
         }
         assertEquals(10, firstService)
         assertArrayEquals(message, rebuilt.toByteArray())
+    }
+
+    @Test
+    fun rejectsCorruptedLengthPrefix() {
+        val frame = SapFraming.single(service = 1, message = byteArrayOf(1), transportMtu = 500)
+        frame[0] = 0x7F // corrupt the declared length, leaving the prefix CRC stale
+        val failed = runCatching { SapFraming.parse(frame, transportMtu = 500) }.isFailure
+        assertTrue(failed)
     }
 }

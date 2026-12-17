@@ -78,6 +78,7 @@ class BandTransport(
     // Incoming message reassembly (one message at a time).
     private var incomingService = -1
     private var incoming = mutableListOf<Byte>()
+    private var expectedFragment = 0
 
     // Reconnect state: deliberate disconnects clear the address.
     private var lastAddress: String? = null
@@ -158,6 +159,13 @@ class BandTransport(
                 g.requestMtu(517)
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                 ready = false
+                // Frames queued for the dead link must not leak into the next
+                // connection: their session state (acks, sequences) is gone.
+                writeInFlight = false
+                writeGeneration++
+                writeQueue.clear()
+                incomingService = -1
+                incoming = mutableListOf()
                 listener.onDisconnected()
                 scheduleReconnect()
             }
@@ -165,6 +173,7 @@ class BandTransport(
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return
             listener.onLog("MTU changed: $mtu (status $status)")
             if (status == BluetoothGatt.GATT_SUCCESS && mtu < MIN_ATT_MTU) {
                 // Too small for the 105-byte capability frame: give up cleanly
@@ -178,6 +187,7 @@ class BandTransport(
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener.onLog("Service discovery failed: $status")
                 return
@@ -217,6 +227,7 @@ class BandTransport(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
+            if (g !== gatt) return
             handleIncoming(value)
         }
 
@@ -225,6 +236,7 @@ class BandTransport(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
+            if (g !== gatt) return
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: return
             handleIncoming(value)
@@ -235,6 +247,9 @@ class BandTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            // A late callback from a write that already timed out must not
+            // release the next queued write: only the latest write counts.
+            if (g !== gatt || !writeInFlight) return
             writeInFlight = false
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener.onLog("Write status $status")
@@ -311,13 +326,25 @@ class BandTransport(
             SapFraming.KIND_FIRST -> {
                 incomingService = parsed.service ?: -1
                 incoming = parsed.payload.toMutableList()
+                expectedFragment = 1
             }
-            SapFraming.KIND_CONTINUE ->
-                if (incomingService >= 0) incoming.addAll(parsed.payload.toList())
+            SapFraming.KIND_CONTINUE -> {
+                // A missing fragment corrupts the message: drop it instead of
+                // gluing the tail onto stale data.
+                if (incomingService >= 0 && parsed.fragment == expectedFragment) {
+                    incoming.addAll(parsed.payload.toList())
+                    expectedFragment++
+                } else {
+                    incomingService = -1
+                    incoming = mutableListOf()
+                }
+            }
             SapFraming.KIND_LAST -> {
-                if (incomingService >= 0) {
+                if (incomingService >= 0 && parsed.fragment == expectedFragment) {
                     incoming.addAll(parsed.payload.toList())
                     listener.onMessage(incomingService, incoming.toByteArray())
+                } else if (incomingService >= 0) {
+                    listener.onLog("Dropped incomplete message for service $incomingService")
                 }
                 incomingService = -1
                 incoming = mutableListOf()

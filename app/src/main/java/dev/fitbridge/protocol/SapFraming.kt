@@ -111,7 +111,12 @@ object SapFraming {
     }
 
     /** A received frame: prefix and CRC already validated. */
-    data class Parsed(val service: Int?, val payload: ByteArray, val kind: Int)
+    data class Parsed(
+        val service: Int?,
+        val payload: ByteArray,
+        val kind: Int,
+        val fragment: Int = 0,
+    )
 
     /** Parses one received frame at the given transport MTU. */
     fun parse(frame: ByteArray, transportMtu: Int): Parsed {
@@ -120,6 +125,9 @@ object SapFraming {
         val length = if (transportMtu < 256) {
             frame[0].toInt() and 0xFF
         } else {
+            val declared = byteArrayOf(frame[0], frame[1])
+            val prefixCrc = ((frame[2].toInt() and 0xFF) shl 8) or (frame[3].toInt() and 0xFF)
+            require(Crc16.compute(declared) == prefixCrc) { "prefix CRC mismatch" }
             ((frame[0].toInt() and 0xFF) shl 8) or (frame[1].toInt() and 0xFF)
         }
         require(frame.size >= prefixSize + length + 2) { "frame shorter than declared length" }
@@ -130,12 +138,13 @@ object SapFraming {
 
         val flags = body[0].toInt() and 0xFF
         val kind = (flags shr 1) and 0x03
+        val fragment = body[1].toInt() and 0x0F
         return if (kind == KIND_SINGLE) {
-            Parsed(body[2].toInt() and 0xFF, body.copyOfRange(4, body.size), kind)
+            Parsed(body[2].toInt() and 0xFF, body.copyOfRange(4, body.size), kind, fragment)
         } else {
             val payloadStart = if (kind == KIND_FIRST) 4 else 2
             val service = if (kind == KIND_FIRST) body[2].toInt() and 0xFF else null
-            Parsed(service, body.copyOfRange(payloadStart, body.size), kind)
+            Parsed(service, body.copyOfRange(payloadStart, body.size), kind, fragment)
         }
     }
 }
