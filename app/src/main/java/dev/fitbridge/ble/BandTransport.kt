@@ -12,6 +12,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import dev.fitbridge.protocol.SapFraming
 import java.util.LinkedList
 import java.util.UUID
@@ -31,6 +32,12 @@ class BandTransport(
         fun onMessage(service: Int, payload: ByteArray)
         fun onLog(line: String)
         fun onDisconnected()
+
+        /**
+         * The link has been silent for a while: send a cheap request so a live
+         * band answers and a dead one is detected by the watchdog.
+         */
+        fun onLinkStalled()
     }
 
     /** Identity the band announces in its capability (peer description) frame. */
@@ -61,6 +68,18 @@ class BandTransport(
 
         /** Smallest useful ATT MTU: the capability reply alone is 105 bytes. */
         private const val MIN_ATT_MTU = 108
+
+        /** How often the watchdog checks whether the link is still alive. */
+        private const val WATCHDOG_TICK_MS = 5_000L
+
+        /** Silence longer than this means the link is suspect, not just idle. */
+        private const val STALL_MS = 30_000L
+
+        /** Time the band gets to answer the probe before we reconnect. */
+        private const val PROBE_TIMEOUT_MS = 6_000L
+
+        /** A GATT connection that never reaches the handshake is useless. */
+        private const val HANDSHAKE_TIMEOUT_MS = 15_000L
     }
 
     private val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -86,10 +105,17 @@ class BandTransport(
     private var reconnectScheduled = false
     private var generation = 0
 
+    // Link watchdog: BLE often reports a connection long after the band is
+    // out of range, so liveness is judged by traffic, not by the GATT state.
+    private var lastTrafficAt = 0L
+    private var probeSentAt = 0L
+    private var watchdogRunning = false
+
     @SuppressLint("MissingPermission")
     fun connect(address: String) {
         generation++
         lastAddress = address
+        stopWatchdog()
         val device: BluetoothDevice = manager.adapter.getRemoteDevice(address)
         listener.onLog("Connecting to $address")
         // Tear the previous connection down completely: closing a GATT while
@@ -108,18 +134,74 @@ class BandTransport(
         writeGeneration++
         writeInFlight = false
         writeQueue.clear()
+        stopWatchdog()
         gatt?.disconnect()
         gatt?.close()
         gatt = null
     }
 
-    /** Exponential backoff, capped at 60 s: 2, 4, 8, 16, 32, 60… */
+    /**
+     * Watches the link every [WATCHDOG_TICK_MS]: after [STALL_MS] of silence it
+     * asks the listener for a cheap probe, and when the band still does not
+     * answer within [PROBE_TIMEOUT_MS] the link is dropped and reconnected.
+     */
+    private fun startWatchdog() {
+        if (watchdogRunning) return
+        watchdogRunning = true
+        lastTrafficAt = SystemClock.elapsedRealtime()
+        probeSentAt = 0L
+        handler.postDelayed(watchdogTick, WATCHDOG_TICK_MS)
+    }
+
+    private fun stopWatchdog() {
+        watchdogRunning = false
+        probeSentAt = 0L
+        handler.removeCallbacks(watchdogTick)
+    }
+
+    private val watchdogTick = object : Runnable {
+        override fun run() {
+            if (!watchdogRunning) return
+            val now = SystemClock.elapsedRealtime()
+            val silent = now - lastTrafficAt
+            if (probeSentAt == 0L && silent >= STALL_MS && lastAddress != null) {
+                listener.onLog("Нет ответа от часов ${silent / 1000} с, проверка связи")
+                probeSentAt = now
+                listener.onLinkStalled()
+            } else if (probeSentAt != 0L && now - probeSentAt >= PROBE_TIMEOUT_MS) {
+                listener.onLog("Часы не ответили на проверку, переподключение")
+                probeSentAt = 0L
+                dropLink()
+                return
+            }
+            handler.postDelayed(this, WATCHDOG_TICK_MS)
+        }
+    }
+
+    /** Closes a link that looks alive to the stack but carries nothing. */
+    private fun dropLink() {
+        val g = gatt
+        ready = false
+        writeInFlight = false
+        writeGeneration++
+        writeQueue.clear()
+        incomingService = -1
+        incoming = mutableListOf()
+        stopWatchdog()
+        listener.onDisconnected()
+        g?.disconnect()
+        g?.close()
+        gatt = null
+        scheduleReconnect()
+    }
+
+    /** Exponential backoff, capped at 60 s: 1, 2, 4, 8, 16, 32, 60… */
     @SuppressLint("MissingPermission")
     private fun scheduleReconnect() {
         val address = lastAddress ?: return
         if (reconnectScheduled) return
         reconnectScheduled = true
-        val delay = 2000L shl minOf(reconnectAttempt, 5)
+        val delay = 1000L shl minOf(reconnectAttempt, 6)
         val capped = minOf(delay, 60_000L)
         reconnectAttempt++
         listener.onLog("Reconnecting in ${capped / 1000}s")
@@ -157,8 +239,17 @@ class BandTransport(
             if (newState == BluetoothGatt.STATE_CONNECTED) {
                 listener.onLog("Connected, requesting MTU")
                 g.requestMtu(517)
+                // A connection that never completes the handshake is dead
+                // even though the stack reports it as connected.
+                handler.postDelayed({
+                    if (g === gatt && !ready) {
+                        listener.onLog("Рукопожатие не завершилось, переподключение")
+                        dropLink()
+                    }
+                }, HANDSHAKE_TIMEOUT_MS)
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                 ready = false
+                stopWatchdog()
                 // Frames queued for the dead link must not leak into the next
                 // connection: their session state (acks, sequences) is gone.
                 writeInFlight = false
@@ -293,6 +384,8 @@ class BandTransport(
     }
 
     private fun handleIncoming(frame: ByteArray) {
+        lastTrafficAt = SystemClock.elapsedRealtime()
+        probeSentAt = 0L
         android.util.Log.i(TAG, "RX raw ${frame.size}B ${frame.joinToString(" ") { String.format("%02x", it.toInt() and 0xFF) }}")
         if (!ready) {
             // Handshake: the band sends a raw 105-byte capability request
@@ -310,6 +403,9 @@ class BandTransport(
                 handler.post { drainQueue() }
                 ready = true
                 reconnectAttempt = 0
+                // The handshake proves the link is alive: start the watchdog
+                // that detects a silent link later.
+                startWatchdog()
                 listener.onReady(transportMtu)
             } else {
                 listener.onLog("Unexpected pre-handshake data: ${frame.size} bytes")

@@ -127,6 +127,7 @@ private fun FitBridgeBottomBar(
     tab: Tab,
     onSelect: (Tab) -> Unit,
     connected: Boolean,
+    reconnecting: Boolean,
 ) {
     NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
         Tab.entries.forEach { entry ->
@@ -144,8 +145,11 @@ private fun FitBridgeBottomBar(
                                     .padding(top = 1.dp, end = 1.dp)
                                     .size(8.dp)
                                     .background(
-                                        if (connected) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.error,
+                                        when {
+                                            connected -> MaterialTheme.colorScheme.primary
+                                            reconnecting -> MaterialTheme.colorScheme.tertiary
+                                            else -> MaterialTheme.colorScheme.error
+                                        },
                                         CircleShape,
                                     ),
                             )
@@ -175,6 +179,20 @@ private fun FitBridgeApp() {
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { permissionTick++ }
     val permissionsOk = remember(permissionTick) { BlePermissions.granted(context) }
+    // Android 13+ also gates our own notifications behind a runtime permission;
+    // it is asked once, so a denial is not repeated on every resume.
+    val notificationsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { permissionTick++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && permissionTick == 0 &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val pairedBand = remember(permissionsOk) { findPairedBand(context) }
     val onboardingPrefs = remember {
         context.getSharedPreferences(ONBOARDING_PREFS, Context.MODE_PRIVATE)
@@ -201,6 +219,7 @@ private fun FitBridgeApp() {
                     tab = tab,
                     onSelect = { tab = it },
                     connected = session.connected,
+                    reconnecting = session.reconnecting,
                 )
             },
         ) { padding ->
@@ -440,7 +459,6 @@ private fun PermissionsStep(permissionsOk: Boolean, requestPermissions: () -> Un
 
 @Composable
 private fun ConnectStep(session: BandSession, pairedBand: BluetoothDevice?, onSkip: () -> Unit) {
-    val connecting = session.connected && session.peerInfo == null
     Text("Подключение", style = MaterialTheme.typography.titleMedium)
     Text(
         "Сначала сопрягите часы в настройках Bluetooth Android, затем подключите их здесь.",
@@ -451,14 +469,7 @@ private fun ConnectStep(session: BandSession, pairedBand: BluetoothDevice?, onSk
     } else {
         Text("Найдены часы: ${pairedBand.name} · ${pairedBand.address}", fontSize = 13.sp)
     }
-    InfoRow(
-        "Статус",
-        when {
-            connecting -> "Подключение…"
-            session.connected -> "Подключено"
-            else -> "Не подключено"
-        },
-    )
+    InfoRow("Статус", connectionLabel(session))
     Text(
         session.status,
         fontSize = 12.sp,
@@ -466,16 +477,27 @@ private fun ConnectStep(session: BandSession, pairedBand: BluetoothDevice?, onSk
     )
     Button(
         modifier = Modifier.fillMaxWidth(),
-        enabled = pairedBand != null && !session.connected,
+        enabled = pairedBand != null && !session.connected && !session.connecting,
         onClick = { pairedBand?.let { session.connect(it.address) } },
     ) { Text("Подключить") }
-    if (session.connected) {
+    if (session.connected || session.connecting || session.reconnecting) {
         OutlinedButton(
             modifier = Modifier.fillMaxWidth(),
             onClick = { session.disconnect() },
         ) { Text("Отключить") }
     }
     TextButton(onClick = onSkip) { Text("Пропустить") }
+}
+
+/**
+ * One honest connection label for every screen: optimistic "connected" is
+ * never shown while the link is down or still being established.
+ */
+private fun connectionLabel(session: BandSession): String = when {
+    session.connected -> "Подключено"
+    session.reconnecting -> "Переподключение…"
+    session.connecting -> "Подключение…"
+    else -> "Не подключено"
 }
 
 @Composable
@@ -593,7 +615,6 @@ private fun HomeTab(
     pairedBand: BluetoothDevice?,
     modifier: Modifier = Modifier,
 ) {
-    val connecting = session.connected && session.peerInfo == null
     val ready = session.connected && session.peerInfo != null
 
     Column(
@@ -602,7 +623,7 @@ private fun HomeTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        StatusCard(session, pairedBand, connecting)
+        StatusCard(session, pairedBand)
         MetricsGrid(session)
         SleepStagesCard(session)
         GoalsCard(session)
@@ -635,16 +656,23 @@ private fun HomeTab(
                     }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = session.connected || pairedBand != null,
+                        enabled = session.connected || session.connecting ||
+                            session.reconnecting || pairedBand != null,
                         onClick = {
-                            if (session.connected) {
+                            if (session.connected || session.connecting || session.reconnecting) {
                                 session.disconnect()
                             } else {
                                 pairedBand?.let { session.connect(it.address) }
                             }
                         },
                     ) {
-                        Text(if (session.connected) "Отключить" else "Подключить")
+                        Text(
+                            if (session.connected || session.connecting || session.reconnecting) {
+                                "Отключить"
+                            } else {
+                                "Подключить"
+                            },
+                        )
                     }
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
@@ -663,7 +691,6 @@ private fun HomeTab(
 private fun StatusCard(
     session: BandSession,
     pairedBand: BluetoothDevice?,
-    connecting: Boolean,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -672,22 +699,22 @@ private fun StatusCard(
                     Modifier
                         .size(10.dp)
                         .background(
-                            if (session.connected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.outline,
+                            when {
+                                session.connected -> MaterialTheme.colorScheme.primary
+                                session.connecting || session.reconnecting ->
+                                    MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.outline
+                            },
                             CircleShape,
                         ),
                 )
                 Text(
-                    text = when {
-                        connecting -> "Подключение…"
-                        session.connected -> "Подключено"
-                        else -> "Не подключено"
-                    },
+                    text = connectionLabel(session),
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(start = 8.dp),
                 )
             }
-            if (connecting) {
+            if (session.connecting || session.reconnecting) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             Text(

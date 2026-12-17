@@ -96,6 +96,16 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 `minSdk` = 27, чтобы APK ставился на J2 Core (Android 8.1).
 
+## Совместимость: Android 8 - 14+
+
+Одно APK работает от Android 8.0 (minSdk 27) до Android 14 и новее (compileSdk/targetSdk 35).
+
+- **Android 8-11:** Bluetooth требует разрешения на геолокацию (`ACCESS_FINE_LOCATION`).
+- **Android 12+:** используются `BLUETOOTH_SCAN` (с флагом `neverForLocation`) и `BLUETOOTH_CONNECT`.
+- **Android 13+:** приложение просит разрешение на уведомления (`POST_NOTIFICATIONS`) для фонового уведомления статуса.
+- **Android 14+:** работают и ужесточённые правила для фоновых сервисов и уведомлений; медиа-мост читает активный плеер через доступ к уведомлениям.
+- Версионно-зависимый код (запись характеристик, дескрипторы, каналы уведомлений) разделён проверками `Build.VERSION.SDK_INT`.
+
 ## Доступ к уведомлениям
 
 Android требует явно разрешить доступ. На J2 Core страница настроек может быть недоступна, тогда включите через adb:
@@ -170,6 +180,16 @@ export JAVA_HOME=/path/to/jdk17
 ```
 
 `minSdk` is 27 so the APK installs on the J2 Core.
+
+## Compatibility: Android 8 - 14+
+
+One APK runs from Android 8.0 (minSdk 27) to Android 14 and newer (compileSdk/targetSdk 35).
+
+- **Android 8-11:** Bluetooth requires the location permission (`ACCESS_FINE_LOCATION`).
+- **Android 12+:** uses `BLUETOOTH_SCAN` (with `neverForLocation`) and `BLUETOOTH_CONNECT`.
+- **Android 13+:** the app asks for the notification permission (`POST_NOTIFICATIONS`) for the status notification.
+- **Android 14+:** works under the stricter background and notification rules; the media bridge reads the active player through notification access.
+- Version-dependent code (characteristic writes, descriptors, notification channels) is split with `Build.VERSION.SDK_INT` checks.
 
 ## Notification access
 

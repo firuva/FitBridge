@@ -37,7 +37,14 @@ class BandSession(private val context: Context) {
 
     var status by mutableStateOf("Готово")
         private set
+    /** True only while the link is usable (handshake done), never optimistic. */
     var connected by mutableStateOf(false)
+        private set
+    /** True from the connect request until the handshake completes or fails. */
+    var connecting by mutableStateOf(false)
+        private set
+    /** True while the transport is trying to restore a dropped link. */
+    var reconnecting by mutableStateOf(false)
         private set
     var battery by mutableStateOf<Int?>(null)
         private set
@@ -337,7 +344,9 @@ class BandSession(private val context: Context) {
         transport?.disconnect()
         val t = BandTransport(context, listener)
         transport = t
-        connected = true
+        connected = false
+        connecting = true
+        reconnecting = false
         status = "Подключение к $address"
         t.connect(address)
     }
@@ -349,6 +358,8 @@ class BandSession(private val context: Context) {
         transport?.disconnect()
         transport = null
         connected = false
+        connecting = false
+        reconnecting = false
         status = "Отключено"
         refreshStatusNotification()
     }
@@ -522,7 +533,13 @@ class BandSession(private val context: Context) {
 
     private val listener = object : BandTransport.Listener {
         override fun onReady(transportMtu: Int) {
+            // Also reached after an automatic reconnect, not only after the
+            // user pressed Connect: the link is usable again.
+            connected = true
+            connecting = false
+            reconnecting = false
             status = "Сессия готова (MTU $transportMtu)"
+            refreshStatusNotification()
             handler.postDelayed({
                 transport?.send(Services.OOBE, BandMessages.watchInfo())
             }, 250)
@@ -611,9 +628,19 @@ class BandSession(private val context: Context) {
             status = line
         }
 
+        override fun onLinkStalled() {
+            // A cheap request the band always answers: its reply resets the
+            // watchdog, its absence makes the watchdog reconnect.
+            transport?.send(Services.SETTINGS, BandMessages.batteryRequest())
+        }
+
         override fun onDisconnected() {
             connected = false
-            status = "Отключено"
+            connecting = false
+            // The transport reconnects on its own unless the user disconnected,
+            // which clears the transport and cannot reach this callback.
+            reconnecting = transport != null
+            status = if (reconnecting) "Переподключение…" else "Отключено"
             refreshStatusNotification()
         }
     }
