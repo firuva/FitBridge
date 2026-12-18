@@ -96,6 +96,21 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 `minSdk` = 27, чтобы APK ставился на J2 Core (Android 8.1).
 
+## Поиск часов без сопряжения
+
+Часы не обязательно сопрягать в настройках Android заранее. На вкладке «Главная» есть кнопка **«Найти часы»**: приложение сканирует BLE-рекламу, распознаёт Galaxy Fit 3 по имени (Fit3 / R390 / Galaxy Fit) и предлагает подключиться по адресу. Android может показать системный запрос сопряжения — подтвердите его (код на часах не вводится).
+
+## Надёжность связи
+
+GATT-стек часто продолжает сообщать «подключено», когда часы уже вне зоны. Поэтому живость связи определяется трафиком, а не состоянием GATT:
+
+- после 30 с тишины приложение посылает дешёвую пробу (запрос заряда);
+- если за 6 с ответа нет — соединение закрывается и переподключается автоматически (задержка 1 с, затем до 60 с);
+- после ответа на пробу следующая проверка откладывается до 5 минут;
+- рукопожатие, не завершившееся за 15 с, считается провалом и перезапускается.
+
+Статус в интерфейсе честный: «Подключено» показывается только для рабочей связи, отдельно видны «Подключение…» и «Переподключение…».
+
 ## Совместимость: Android 8 - 14+
 
 Одно APK работает от Android 8.0 (minSdk 27) до Android 14 и новее (compileSdk/targetSdk 35).
@@ -180,6 +195,21 @@ export JAVA_HOME=/path/to/jdk17
 ```
 
 `minSdk` is 27 so the APK installs on the J2 Core.
+
+## Finding the band without pairing
+
+The band does not have to be bonded in Android settings first. The Home tab has a **"Find band"** button: the app scans BLE advertisements, recognizes the Galaxy Fit 3 by name (Fit3 / R390 / Galaxy Fit) and offers to connect by address. Android may show the system pairing dialog — confirm it (no code is entered on the band).
+
+## Link reliability
+
+The GATT stack often keeps reporting "connected" when the band is already out of range. Liveness is therefore judged by traffic, not by the GATT state:
+
+- after 30 s of silence the app sends a cheap probe (battery request);
+- with no reply within 6 s the link is closed and reconnected automatically (1 s delay, then up to 60 s);
+- after an answered probe the next check is postponed to 5 minutes;
+- a handshake that does not finish within 15 s counts as a failure and restarts.
+
+The UI status is honest: "Connected" is shown only for a working link; "Connecting…" and "Reconnecting…" are separate.
 
 ## Compatibility: Android 8 - 14+
 

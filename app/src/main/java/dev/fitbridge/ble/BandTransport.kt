@@ -72,12 +72,6 @@ class BandTransport(
         /** How often the watchdog checks whether the link is still alive. */
         private const val WATCHDOG_TICK_MS = 5_000L
 
-        /** Silence longer than this means the link is suspect, not just idle. */
-        private const val STALL_MS = 30_000L
-
-        /** Time the band gets to answer the probe before we reconnect. */
-        private const val PROBE_TIMEOUT_MS = 6_000L
-
         /** A GATT connection that never reaches the handshake is useless. */
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
     }
@@ -105,11 +99,11 @@ class BandTransport(
     private var reconnectScheduled = false
     private var generation = 0
 
-    // Link watchdog: BLE often reports a connection long after the band is
-    // out of range, so liveness is judged by traffic, not by the GATT state.
-    private var lastTrafficAt = 0L
-    private var probeSentAt = 0L
+    // Liveness is judged by traffic, not by the GATT state: the stack keeps
+    // reporting "connected" long after the band is out of range.
+    private val watchdog = LinkWatchdog()
     private var watchdogRunning = false
+    private var handshakeToken = 0
 
     @SuppressLint("MissingPermission")
     fun connect(address: String) {
@@ -135,27 +129,23 @@ class BandTransport(
         writeInFlight = false
         writeQueue.clear()
         stopWatchdog()
+        handshakeToken++
         gatt?.disconnect()
         gatt?.close()
         gatt = null
     }
 
-    /**
-     * Watches the link every [WATCHDOG_TICK_MS]: after [STALL_MS] of silence it
-     * asks the listener for a cheap probe, and when the band still does not
-     * answer within [PROBE_TIMEOUT_MS] the link is dropped and reconnected.
-     */
+    /** Runs [watchdog] every [WATCHDOG_TICK_MS] and acts on its verdict. */
     private fun startWatchdog() {
         if (watchdogRunning) return
         watchdogRunning = true
-        lastTrafficAt = SystemClock.elapsedRealtime()
-        probeSentAt = 0L
+        watchdog.onConnected(SystemClock.elapsedRealtime())
         handler.postDelayed(watchdogTick, WATCHDOG_TICK_MS)
     }
 
     private fun stopWatchdog() {
         watchdogRunning = false
-        probeSentAt = 0L
+        watchdog.onDisconnected()
         handler.removeCallbacks(watchdogTick)
     }
 
@@ -163,16 +153,19 @@ class BandTransport(
         override fun run() {
             if (!watchdogRunning) return
             val now = SystemClock.elapsedRealtime()
-            val silent = now - lastTrafficAt
-            if (probeSentAt == 0L && silent >= STALL_MS && lastAddress != null) {
-                listener.onLog("Нет ответа от часов ${silent / 1000} с, проверка связи")
-                probeSentAt = now
-                listener.onLinkStalled()
-            } else if (probeSentAt != 0L && now - probeSentAt >= PROBE_TIMEOUT_MS) {
-                listener.onLog("Часы не ответили на проверку, переподключение")
-                probeSentAt = 0L
-                dropLink()
-                return
+            when (watchdog.tick(now)) {
+                LinkWatchdog.Action.PROBE -> {
+                    listener.onLog(
+                        "Нет ответа от часов ${watchdog.silentFor(now) / 1000} с, проверка связи",
+                    )
+                    listener.onLinkStalled()
+                }
+                LinkWatchdog.Action.RECONNECT -> {
+                    listener.onLog("Часы не ответили на проверку, переподключение")
+                    dropLink()
+                    return
+                }
+                LinkWatchdog.Action.NONE -> Unit
             }
             handler.postDelayed(this, WATCHDOG_TICK_MS)
         }
@@ -181,7 +174,11 @@ class BandTransport(
     /** Closes a link that looks alive to the stack but carries nothing. */
     private fun dropLink() {
         val g = gatt
+        // A second drop (watchdog plus handshake timeout) must not schedule a
+        // second reconnect for the same link.
+        if (g == null && !ready) return
         ready = false
+        handshakeToken++
         writeInFlight = false
         writeGeneration++
         writeQueue.clear()
@@ -217,6 +214,9 @@ class BandTransport(
             listener.onLog("Not ready, dropping message for service $service")
             return
         }
+        // Real traffic restarts the short detection window: the link is in
+        // active use, so silence is suspicious again.
+        watchdog.onAppTraffic()
         val frames = runCatching { SapFraming.fragment(service, message, transportMtu) }
             .getOrElse {
                 listener.onLog("Cannot frame message for service $service: ${it.message}")
@@ -241,13 +241,16 @@ class BandTransport(
                 g.requestMtu(517)
                 // A connection that never completes the handshake is dead
                 // even though the stack reports it as connected.
+                handshakeToken++
+                val token = handshakeToken
                 handler.postDelayed({
-                    if (g === gatt && !ready) {
+                    if (token == handshakeToken && g === gatt && !ready) {
                         listener.onLog("Рукопожатие не завершилось, переподключение")
                         dropLink()
                     }
                 }, HANDSHAKE_TIMEOUT_MS)
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                handshakeToken++
                 ready = false
                 stopWatchdog()
                 // Frames queued for the dead link must not leak into the next
@@ -384,8 +387,8 @@ class BandTransport(
     }
 
     private fun handleIncoming(frame: ByteArray) {
-        lastTrafficAt = SystemClock.elapsedRealtime()
-        probeSentAt = 0L
+        // Any frame proves the link is alive; it also answers a pending probe.
+        if (ready) watchdog.onTraffic(SystemClock.elapsedRealtime())
         android.util.Log.i(TAG, "RX raw ${frame.size}B ${frame.joinToString(" ") { String.format("%02x", it.toInt() and 0xFF) }}")
         if (!ready) {
             // Handshake: the band sends a raw 105-byte capability request
@@ -402,6 +405,7 @@ class BandTransport(
                 synchronized(writeQueue) { writeQueue.add(reply) }
                 handler.post { drainQueue() }
                 ready = true
+                handshakeToken++
                 reconnectAttempt = 0
                 // The handshake proves the link is alive: start the watchdog
                 // that detects a silent link later.

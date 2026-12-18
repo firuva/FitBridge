@@ -46,6 +46,9 @@ class BandSession(private val context: Context) {
     /** True while the transport is trying to restore a dropped link. */
     var reconnecting by mutableStateOf(false)
         private set
+    /** Address of the band this session talks to, null when disconnected. */
+    var bandAddress by mutableStateOf<String?>(null)
+        private set
     var battery by mutableStateOf<Int?>(null)
         private set
     var charging by mutableStateOf(0)
@@ -347,6 +350,7 @@ class BandSession(private val context: Context) {
         connected = false
         connecting = true
         reconnecting = false
+        bandAddress = address
         status = "Подключение к $address"
         t.connect(address)
     }
@@ -360,6 +364,7 @@ class BandSession(private val context: Context) {
         connected = false
         connecting = false
         reconnecting = false
+        bandAddress = null
         status = "Отключено"
         refreshStatusNotification()
     }

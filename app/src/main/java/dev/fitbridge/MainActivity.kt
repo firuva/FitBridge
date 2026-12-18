@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.fitbridge.band.BandSession
+import dev.fitbridge.ble.BandScanner
 import dev.fitbridge.ble.BlePermissions
 import dev.fitbridge.notifications.Forwarder
 import dev.fitbridge.session.BandLanguage
@@ -193,7 +194,28 @@ private fun FitBridgeApp() {
             notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    val pairedBand = remember(permissionsOk) { findPairedBand(context) }
+    val pairedBand = remember(permissionsOk, session.bandAddress) { findPairedBand(context) }
+    // Bands found by an explicit BLE scan, when none is bonded yet: the Fit 3
+    // can be connected by address without pairing it in the system settings.
+    val scanner = remember { BandScanner(context) }
+    var scannedBands by remember { mutableStateOf(listOf<BandScanner.Found>()) }
+    var scanning by remember { mutableStateOf(false) }
+    val scanForBands = {
+        if (!scanning) {
+            scannedBands = emptyList()
+            scanning = true
+            scanner.start(
+                onFound = { found ->
+                    scannedBands = (scannedBands.filterNot { it.address == found.address } + found)
+                },
+                onError = { },
+                onFinished = { scanning = false },
+            )
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { scanner.stop() }
+    }
     val onboardingPrefs = remember {
         context.getSharedPreferences(ONBOARDING_PREFS, Context.MODE_PRIVATE)
     }
@@ -238,6 +260,9 @@ private fun FitBridgeApp() {
                             permissionLauncher.launch(BlePermissions.required())
                         },
                         pairedBand = pairedBand,
+                        scannedBands = scannedBands,
+                        scanning = scanning,
+                        scanForBands = scanForBands,
                     )
                     Tab.BAND -> BandTab(session, permissionOk = permissionsOk)
                     Tab.LOG -> LogTab(session)
@@ -255,7 +280,9 @@ private fun FitBridgeApp() {
 private fun findPairedBand(context: Context): BluetoothDevice? = runCatching {
     val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     manager.adapter?.bondedDevices?.firstOrNull {
-        it.name?.contains("Fit3") == true || it.name?.contains("Galaxy Fit") == true
+        it.name?.contains("Fit3") == true ||
+            it.name?.contains("Galaxy Fit") == true ||
+            it.name?.contains("R390") == true
     }
 }.getOrNull()
 
@@ -613,6 +640,9 @@ private fun HomeTab(
     permissionsOk: Boolean,
     requestPermissions: () -> Unit,
     pairedBand: BluetoothDevice?,
+    scannedBands: List<BandScanner.Found>,
+    scanning: Boolean,
+    scanForBands: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val ready = session.connected && session.peerInfo != null
@@ -649,31 +679,37 @@ private fun HomeTab(
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Подключение", style = MaterialTheme.typography.titleMedium)
-                    if (pairedBand == null) {
+                    if (pairedBand == null && scannedBands.isEmpty()) {
                         EmptyHint(
-                            "Часы не найдены - сопрягите их в настройках Bluetooth Android",
+                            "Часы не сопряжены - нажмите «Найти часы» или сопрягите их " +
+                                "в настройках Bluetooth Android",
                         )
+                    }
+                    // Every known band is offered: the bonded one first, then
+                    // anything the BLE scan found by address.
+                    val candidates = buildList<Pair<String, String>> {
+                        pairedBand?.let { add((it.name ?: "Galaxy Fit3") to it.address) }
+                        scannedBands.filterNot { s -> s.address == pairedBand?.address }
+                            .forEach { add("${it.name} (RSSI ${it.rssi})" to it.address) }
+                    }
+                    candidates.forEach { (label, address) ->
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !session.connected && !session.connecting,
+                            onClick = { session.connect(address) },
+                        ) { Text("Подключить: $label") }
+                    }
+                    if (session.connected || session.connecting || session.reconnecting) {
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { session.disconnect() },
+                        ) { Text("Отключить") }
                     }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = session.connected || session.connecting ||
-                            session.reconnecting || pairedBand != null,
-                        onClick = {
-                            if (session.connected || session.connecting || session.reconnecting) {
-                                session.disconnect()
-                            } else {
-                                pairedBand?.let { session.connect(it.address) }
-                            }
-                        },
-                    ) {
-                        Text(
-                            if (session.connected || session.connecting || session.reconnecting) {
-                                "Отключить"
-                            } else {
-                                "Подключить"
-                            },
-                        )
-                    }
+                        enabled = !scanning && !session.connected,
+                        onClick = scanForBands,
+                    ) { Text(if (scanning) "Поиск часов…" else "Найти часы") }
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
                         enabled = ready,
@@ -718,8 +754,9 @@ private fun StatusCard(
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             Text(
-                text = pairedBand?.let { "Часы: ${it.name} · ${it.address}" }
-                    ?: "Часы: не найдены",
+                text = session.bandAddress?.let { "Часы: $it" }
+                    ?: pairedBand?.let { "Часы: ${it.name} · ${it.address}" }
+                    ?: "Часы: не сопряжены",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
