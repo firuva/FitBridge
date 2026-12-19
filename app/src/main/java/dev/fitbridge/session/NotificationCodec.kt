@@ -395,7 +395,8 @@ object NotificationCodec {
         return out.toByteArray()
     }
 
-    /** Phone tells the band a notification was dismissed: `01 01 <seq LE32>`. */    fun deleteFromMobile(sequence: Int): ByteArray = byteArrayOf(
+    /** Phone tells the band a notification was dismissed: `01 01 <seq LE32>`. */
+    fun deleteFromMobile(sequence: Int): ByteArray = byteArrayOf(
         0x01, 0x01,
         (sequence and 0xFF).toByte(), ((sequence shr 8) and 0xFF).toByte(),
         ((sequence shr 16) and 0xFF).toByte(), ((sequence shr 24) and 0xFF).toByte(),

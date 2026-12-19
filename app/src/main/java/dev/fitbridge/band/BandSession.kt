@@ -27,6 +27,7 @@ import dev.fitbridge.session.Sleep
 import dev.fitbridge.session.Vitals
 import dev.fitbridge.session.WeatherMessages
 import dev.fitbridge.session.WeatherSource
+import java.util.ArrayDeque
 import java.util.Calendar
 
 /**
@@ -110,9 +111,24 @@ class BandSession(private val context: Context) {
     private var notificationSequence = prefs.getInt(KEY_SEQUENCE, 1)
     private val appIds = mutableMapOf<String, Int>()
     private val syncedAppIcons = mutableSetOf<String>()
-    private val icons = mutableMapOf<String, android.graphics.Bitmap>()
+    /** App icons by their APP_ICON_<id> url, rendered once per app. */
+    private val icons = mutableMapOf<String, android.graphics.Bitmap?>()
+    /** Encoded mono icons: they are inline in every notification, so encode once. */
+    private val monoIcons = mutableMapOf<String, ByteArray?>()
     private val iconChunker = NotificationCodec.IconChunker()
     private var iconGeneration = 0
+    /** Band icon requests waiting for the previous transfer to finish. */
+    private val iconQueue = ArrayDeque<Pair<String, Int>>()
+
+    /**
+     * Body last sent per notification key. An update with an unchanged text
+     * (a progress bar, a timer ticking) is not worth a band entry, and the
+     * band keeps only a few entries per app.
+     */
+    private val lastSent = mutableMapOf<String, String>()
+
+    /** When this app last told the band to clear all notifications. */
+    private var lastClearAllFromMobile = 0L
     private val mediaBridge = MediaBridge(context)
     private val weatherSource = WeatherSource()
 
@@ -128,7 +144,10 @@ class BandSession(private val context: Context) {
         val key = "app:$packageName"
         val stored = prefs.getInt(key, -1)
         val id = if (stored >= 20) stored else {
-            val used = prefs.all.values.filterIsInstance<Int>().toSet()
+            // Only app ids live under "app:" keys: the sequence counter and
+            // other settings share the file and must not be counted.
+            val used = prefs.all.keys.filter { it.startsWith("app:") }
+                .mapNotNull { prefs.all[it] as? Int }.toSet()
             var next = 20
             while (next in used) next++
             prefs.edit().putInt(key, next).apply()
@@ -176,52 +195,76 @@ class BandSession(private val context: Context) {
         override fun forward(pending: Forwarder.Pending) {
             val t = transport ?: return
             if (!connected) return
-            val appId = appIdFor(pending.packageName)
-            val sequence = nextSequence()
-            // Lets a reply from the band find the original notification.
-            Forwarder.register(pending.key, sequence)
-            val iconUrl = "APP_ICON_$appId"
-            if (!icons.containsKey(iconUrl)) appIcon(pending.packageName)?.let { icons[iconUrl] = it }
-            // Mono icons cannot be fetched back by url: they go inline as param 7.
-            val mono = if (iconCapability?.iconFormat == NotificationIcons.MONO) {
-                icons[iconUrl]?.let {
-                    NotificationIcons.encode(iconPixels(it, MONO_ICON_SIZE), MONO_ICON_SIZE, NotificationIcons.MONO)
-                }
-            } else {
-                null
+            // An update of a notification already on the band replaces it:
+            // an unchanged text is skipped, a changed one is sent as a new
+            // entry and the old one is deleted from the band.
+            val previous = Forwarder.sequenceFor(pending.key)
+            if (previous != null) {
+                val text = pending.title + "\n" + pending.body
+                if (lastSent[pending.key] == text) return
+                t.send(Services.NOTIFICATION, NotificationCodec.deleteFromMobile(previous))
             }
-            t.send(
-                Services.NOTIFICATION,
-                NotificationCodec.buildNotification(
-                    appId,
-                    NotificationCodec.Incoming(
-                        sequence = sequence,
-                        title = pending.title,
-                        body = pending.body,
-                        appName = pending.appName,
-                        packageName = pending.packageName,
-                        whenMillis = System.currentTimeMillis(),
-                        canReply = pending.canReply,
-                        iconUrl = iconUrl,
-                        iconNewlyAdded = syncedAppIcons.add(pending.packageName),
-                        iconBinary = mono,
-                    ),
-                ),
-            )
+            sendNotification(t, pending, pending.popup)
             forwarded++
             append("Уведомление отправлено: ${pending.appName}")
         }
 
-        override fun removed(key: String) {}
+        override fun removed(key: String) {
+            val t = transport ?: return
+            lastSent.remove(key)
+            if (!connected) return
+            val sequence = Forwarder.sequenceFor(key) ?: return
+            t.send(Services.NOTIFICATION, NotificationCodec.deleteFromMobile(sequence))
+        }
+    }
+
+    /**
+     * Sends one notification to the band and records its sequence, so a
+     * later update, dismissal or reply can refer to it.
+     */
+    private fun sendNotification(t: BandTransport, pending: Forwarder.Pending, popup: Boolean) {
+        val appId = appIdFor(pending.packageName)
+        val sequence = nextSequence()
+        Forwarder.register(pending.key, sequence)
+        lastSent[pending.key] = pending.title + "\n" + pending.body
+        if (lastSent.size > SENT_MAX) lastSent.clear()
+        val iconUrl = "APP_ICON_$appId"
+        icon(iconUrl, pending.packageName)
+        // Mono icons cannot be fetched back by url: they go inline as param 7.
+        val mono = if (iconCapability?.iconFormat == NotificationIcons.MONO) {
+            monoIcons.getOrPut(iconUrl) {
+                icons[iconUrl]?.let {
+                    NotificationIcons.encode(
+                        iconPixels(it, MONO_ICON_SIZE), MONO_ICON_SIZE, NotificationIcons.MONO,
+                    )
+                }
+            }
+        } else {
+            null
+        }
+        t.send(
+            Services.NOTIFICATION,
+            NotificationCodec.buildNotification(
+                appId,
+                NotificationCodec.Incoming(
+                    sequence = sequence,
+                    title = pending.title,
+                    body = pending.body,
+                    appName = pending.appName,
+                    packageName = pending.packageName,
+                    whenMillis = System.currentTimeMillis(),
+                    canReply = pending.canReply,
+                    popup = popup,
+                    iconUrl = iconUrl,
+                    iconNewlyAdded = syncedAppIcons.add(pending.packageName),
+                    iconBinary = mono,
+                ),
+            ),
+        )
     }
 
     init {
         Forwarder.register(sink)
-    }
-
-    fun close() {
-        Forwarder.register(null)
-        disconnect()
     }
 
     private fun append(line: String) {
@@ -237,6 +280,15 @@ class BandSession(private val context: Context) {
 
         /** Mono icons are sent inline at the band's fixed 35px thumbnail size. */
         const val MONO_ICON_SIZE = 35
+
+        /** Icon requests held while a transfer runs; the band re-asks if needed. */
+        const val ICON_QUEUE_MAX = 8
+
+        /** Forwarded notifications remembered for update detection. */
+        const val SENT_MAX = 300
+
+        /** A clear echoed by the band this soon after ours is not the user's. */
+        const val CLEAR_ECHO_MS = 5_000L
 
         /** Key of the last used notification sequence in the prefs file. */
         const val KEY_SEQUENCE = "sequence"
@@ -256,8 +308,19 @@ class BandSession(private val context: Context) {
      * Answers the band's icon request with the app icon in its advertised
      * format. Skips silently when the icon or the capability is unknown
      * rather than sending an empty image the band cannot render.
+     *
+     * Only one transfer runs at a time (the band acks the batch, not each
+     * chunk), so a request arriving mid-transfer is queued and sent when the
+     * current one finishes instead of being dropped.
      */
     private fun respondIcon(t: BandTransport, url: String, size: Int) {
+        if (iconChunker.active) {
+            if (iconQueue.size < ICON_QUEUE_MAX) {
+                iconQueue.addLast(url to size)
+                append("Иконка $url: в очереди (${iconQueue.size})")
+            }
+            return
+        }
         val bitmap = icons[url]
         if (bitmap == null) {
             append("Иконка $url: нет изображения, пропуск")
@@ -289,11 +352,20 @@ class BandSession(private val context: Context) {
         append("Иконка $url: ${response.size} байт частями (${batch.size} кадров)")
     }
 
+    /** Starts the next queued icon transfer after one finished or timed out. */
+    private fun nextQueuedIcon() {
+        val t = transport ?: return
+        if (!connected) return
+        val (url, size) = iconQueue.pollFirst() ?: return
+        respondIcon(t, url, size)
+    }
+
     /** Scales the icon and reads it as ARGB pixels for the pure encoder. */
     private fun iconPixels(bitmap: android.graphics.Bitmap, size: Int): IntArray {
         val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, true)
         val pixels = IntArray(size * size)
         scaled.getPixels(pixels, 0, size, 0, 0, size, size)
+        if (scaled !== bitmap) scaled.recycle()
         return pixels
     }
 
@@ -310,6 +382,7 @@ class BandSession(private val context: Context) {
             if (iconChunker.timeout()) {
                 status = "Иконка: таймаут подтверждения"
                 append("Иконка: подтверждение не получено, передача прервана")
+                nextQueuedIcon()
             }
         }, ICON_ACK_TIMEOUT_MS)
     }
@@ -319,13 +392,25 @@ class BandSession(private val context: Context) {
             NotificationCodec.IconChunker.AckResult.Done -> {
                 iconGeneration++
                 append("Иконка: передана на часы")
+                nextQueuedIcon()
             }
             is NotificationCodec.IconChunker.AckResult.Failed -> {
                 iconGeneration++
                 append("Иконка: браслет отклонил передачу (${result.result})")
+                nextQueuedIcon()
             }
             NotificationCodec.IconChunker.AckResult.Ignored -> Unit
         }
+    }
+
+    /**
+     * Renders the installed app's launcher icon once and remembers it. A
+     * missing icon is cached as null too: it will not reappear while the app
+     * runs, and the package manager lookup is not cheap.
+     */
+    private fun icon(url: String, packageName: String) {
+        if (icons.containsKey(url)) return
+        icons[url] = appIcon(packageName)
     }
 
     /** Renders the installed app's launcher icon, or null when it is gone. */
@@ -358,6 +443,7 @@ class BandSession(private val context: Context) {
     fun disconnect() {
         // Drop any icon transfer: its acks can no longer arrive.
         iconChunker.reset()
+        iconQueue.clear()
         iconGeneration++
         transport?.disconnect()
         transport = null
@@ -599,16 +685,17 @@ class BandSession(private val context: Context) {
                     NotificationCodec.parseCapability(payload)?.let {
                         iconCapability = it
                         append("Иконки часов: формат ${it.iconFormat}, размеры ${it.sizes}")
+                        // Mirror the phone's notifications once the band can
+                        // render their icons: a resync before this would post
+                        // entries with a placeholder icon.
+                        handler.postDelayed({ resyncNotifications() }, 300)
                     }
                     NotificationCodec.parseAck(payload)?.let {
                         status = "Уведомление ${it.sequence}: ${if (it.accepted) "принято" else "отклонено"}"
                     }
                     NotificationCodec.parseBandCommand(payload)?.let { command ->
                         append("Команда часов: $command")
-                        // Replies go back to the app that posted the notification.
-                        if (command is NotificationCodec.BandCommand.Reply) {
-                            sink.reply(command.sequence, command.text)
-                        }
+                        handleBandCommand(command)
                     }
                 }
                 SERVICE_QUICK_MESSAGES -> {
@@ -648,6 +735,59 @@ class BandSession(private val context: Context) {
             status = if (reconnecting) "Переподключение…" else "Отключено"
             refreshStatusNotification()
         }
+    }
+
+    /**
+     * Acts on a band-originated notification command instead of only logging
+     * it: a dismissal or clear on the band removes the notification on the
+     * phone too, a tap opens it, a reply is delivered to its app.
+     */
+    private fun handleBandCommand(command: NotificationCodec.BandCommand) {
+        when (command) {
+            is NotificationCodec.BandCommand.Delete -> {
+                val key = Forwarder.keyFor(command.sequence) ?: return
+                // Forget first: dismissing on the phone reposts a removal,
+                // and this entry is already gone from the band.
+                Forwarder.forget(key)
+                lastSent.remove(key)
+                Forwarder.dismissOnPhone(key)
+            }
+            NotificationCodec.BandCommand.ClearAll -> {
+                // The band also echoes the clear this app just sent (e.g. on a
+                // resync); acting on the echo would wipe the phone's shade.
+                if (System.currentTimeMillis() - lastClearAllFromMobile < CLEAR_ECHO_MS) return
+                // Same as above: the mappings go before the phone clears.
+                Forwarder.clearMappings()
+                lastSent.clear()
+                Forwarder.dismissAllOnPhone()
+            }
+            is NotificationCodec.BandCommand.ShowOnPhone -> {
+                Forwarder.keyFor(command.sequence)?.let { Forwarder.openOnPhone(it) }
+            }
+            is NotificationCodec.BandCommand.Reply -> sink.reply(command.sequence, command.text)
+        }
+    }
+
+    /**
+     * After a (re)connect the band still shows the entries from the previous
+     * link, and notifications posted while it was down were never sent. The
+     * band's list is cleared and the phone's current notifications are
+     * mirrored silently (no popups for old messages).
+     */
+    private fun resyncNotifications() {
+        val t = transport ?: return
+        if (!connected) return
+        Forwarder.clearMappings()
+        lastSent.clear()
+        // The band's icon registry is re-announced like in the reference
+        // implementation; the rendered bitmaps stay cached.
+        syncedAppIcons.clear()
+        lastClearAllFromMobile = System.currentTimeMillis()
+        t.send(Services.NOTIFICATION, NotificationCodec.clearAllFromMobile())
+        val shown = Forwarder.snapshot()
+        if (shown.isEmpty()) return
+        append("Восстановление уведомлений: ${shown.size}")
+        shown.forEach { sendNotification(t, it, popup = false) }
     }
 
     private fun onSetupComplete(t: BandTransport) {

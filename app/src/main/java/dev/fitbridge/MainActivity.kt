@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.fitbridge.band.BandSession
+import dev.fitbridge.band.BandSessionHolder
 import dev.fitbridge.ble.BandScanner
 import dev.fitbridge.ble.BlePermissions
 import dev.fitbridge.notifications.Forwarder
@@ -204,7 +205,9 @@ private fun AppHeader(session: BandSession) {
 @Composable
 private fun FitBridgeApp() {
     val context = LocalContext.current
-    val session = remember { BandSession(context) }
+    // One session per process: the band link and notification forwarding must
+    // survive an activity restart (rotation, returning from the shade).
+    val session = remember { BandSessionHolder.get(context) }
     var tab by remember { mutableStateOf(Tab.HOME) }
     var permissionTick by remember { mutableStateOf(0) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -303,9 +306,8 @@ private fun FitBridgeApp() {
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { session.close() }
-    }
+    // No dispose: the session is process-wide on purpose, so the band link
+    // and notification forwarding keep working after the activity ends.
 }
 
 @SuppressLint("MissingPermission")

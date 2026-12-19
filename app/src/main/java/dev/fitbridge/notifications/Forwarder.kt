@@ -20,6 +20,8 @@ object Forwarder {
         val appName: String,
         val packageName: String,
         val canReply: Boolean,
+        /** True to pop the notification up on the band, false to mirror it silently. */
+        val popup: Boolean = true,
     )
 
     interface Sink {
@@ -43,22 +45,50 @@ object Forwarder {
         fun onBandReply(sequence: Int, text: String): Boolean
     }
 
+    /**
+     * Acts on the phone's notifications when the band sends a command back:
+     * the user dismissed one on the band, cleared them all, or tapped one to
+     * open it on the phone. Implemented by the notification listener, the
+     * only component that may cancel or expand other apps' notifications.
+     */
+    interface PhoneHandler {
+        fun dismiss(key: String)
+        fun dismissAll()
+        fun open(key: String)
+    }
+
+    /** Reads the notifications currently shown on the phone, for a resync. */
+    fun interface SnapshotProvider {
+        fun current(): List<Pending>
+    }
+
     @Volatile
     private var sink: Sink? = null
 
     @Volatile
     private var replyHandler: ReplyHandler? = null
 
-    /** Notification keys by the sequence the band knows them by. */
-    private val keysBySequence = HashMap<Int, String>()
+    @Volatile
+    private var phoneHandler: PhoneHandler? = null
+
+    @Volatile
+    private var snapshotProvider: SnapshotProvider? = null
+
+    /**
+     * The band's current sequence for every forwarded notification, keyed by
+     * the band sequence. An updated notification keeps its key but gets a new
+     * sequence, so the old entry is replaced (the band is told to delete it).
+     */
+    private val keysBySequence = LinkedHashMap<Int, String>()
+
+    /** The reverse view: the newest sequence of each notification key. */
+    private val sequenceByKey = HashMap<String, Int>()
 
     fun get(): Sink? = sink
 
     fun register(sink: Sink?) {
         this.sink = sink
-        if (sink == null) {
-            synchronized(keysBySequence) { keysBySequence.clear() }
-        }
+        if (sink == null) clearMappings()
     }
 
     /** The listener registers itself to receive band replies. */
@@ -66,19 +96,39 @@ object Forwarder {
         replyHandler = handler
     }
 
+    /** The listener registers itself to act on the phone's notifications. */
+    fun registerPhoneHandler(handler: PhoneHandler?) {
+        phoneHandler = handler
+    }
+
+    /** The listener registers itself so a session can resync after reconnect. */
+    fun registerSnapshotProvider(provider: SnapshotProvider?) {
+        snapshotProvider = provider
+    }
+
     /**
-     * Remembers which notification a band sequence belongs to. An updated
-     * notification keeps its key but gets a new sequence; both sequences map
-     * to the same key (sequences are never reused) and all are dropped by
-     * [forget] when the notification is dismissed.
+     * Remembers which notification a band sequence belongs to. A key keeps
+     * only its newest sequence: the previous one is dropped here and the band
+     * is told to delete it by the session.
      */
     fun register(key: String, sequence: Int) {
-        synchronized(keysBySequence) { keysBySequence[sequence] = key }
+        synchronized(keysBySequence) {
+            sequenceByKey.put(key, sequence)?.let { keysBySequence.remove(it) }
+            keysBySequence[sequence] = key
+        }
     }
+
+    /** The newest band sequence of a notification, if it was forwarded. */
+    fun sequenceFor(key: String): Int? =
+        synchronized(keysBySequence) { sequenceByKey[key] }
 
     /** The notification key for a band sequence, if it was forwarded. */
     fun keyFor(sequence: Int): String? =
         synchronized(keysBySequence) { keysBySequence[sequence] }
+
+    /** Keys of all forwarded notifications, e.g. to dismiss them on the band's command. */
+    fun keys(): List<String> =
+        synchronized(keysBySequence) { sequenceByKey.keys.toList() }
 
     /**
      * The newest band sequence still mapped to a notification, or null when
@@ -95,8 +145,34 @@ object Forwarder {
     /** Forgets a notification (all its sequences) once it is dismissed. */
     fun forget(key: String) {
         synchronized(keysBySequence) {
+            sequenceByKey.remove(key)
             keysBySequence.values.removeAll { it == key }
         }
+    }
+
+    /** Drops every sequence mapping, e.g. after clearing the band's list. */
+    fun clearMappings() {
+        synchronized(keysBySequence) {
+            keysBySequence.clear()
+            sequenceByKey.clear()
+        }
+    }
+
+    /** The notifications shown on the phone right now; empty when unavailable. */
+    fun snapshot(): List<Pending> = snapshotProvider?.current().orEmpty()
+
+    // ---- Band commands acted on the phone ----
+
+    fun dismissOnPhone(key: String) {
+        phoneHandler?.dismiss(key)
+    }
+
+    fun dismissAllOnPhone() {
+        phoneHandler?.dismissAll()
+    }
+
+    fun openOnPhone(key: String) {
+        phoneHandler?.open(key)
     }
 
     /** Hands a band reply to the listener. Returns true when delivered. */
