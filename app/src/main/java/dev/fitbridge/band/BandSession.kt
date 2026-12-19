@@ -293,6 +293,9 @@ class BandSession(private val context: Context) {
         /** Key of the last used notification sequence in the prefs file. */
         const val KEY_SEQUENCE = "sequence"
 
+        /** Address of the band used last, for an automatic reconnect. */
+        const val KEY_LAST_ADDRESS = "last_address"
+
         /** Clock style picked during onboarding, used by the next connect. */
         const val KEY_TIME_24H = "time_24h"
 
@@ -436,8 +439,22 @@ class BandSession(private val context: Context) {
         connecting = true
         reconnecting = false
         bandAddress = address
+        // Remembered so a restarted process (boot, background service) can
+        // reconnect on its own; a deliberate disconnect clears it.
+        prefs.edit().putString(KEY_LAST_ADDRESS, address).apply()
         status = "Подключение к $address"
         t.connect(address)
+    }
+
+    /**
+     * Reconnects to the band used last, e.g. after a reboot or when the
+     * process was restarted. Does nothing while a link exists or is starting;
+     * the address is only remembered once the user connected on purpose.
+     */
+    fun reconnectLast() {
+        if (transport != null || connected || connecting) return
+        val address = prefs.getString(KEY_LAST_ADDRESS, null) ?: return
+        connect(address)
     }
 
     fun disconnect() {
@@ -451,6 +468,8 @@ class BandSession(private val context: Context) {
         connecting = false
         reconnecting = false
         bandAddress = null
+        // A deliberate disconnect must not be undone by the boot receiver.
+        prefs.edit().remove(KEY_LAST_ADDRESS).apply()
         status = "Отключено"
         refreshStatusNotification()
     }

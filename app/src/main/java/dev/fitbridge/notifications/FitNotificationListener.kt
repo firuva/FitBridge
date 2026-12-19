@@ -76,6 +76,7 @@ class FitNotificationListener : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!shouldForward(sbn)) return
         known[sbn.key] = sbn
+        if (!Background.forwarding(this)) return
 
         val pending = toPending(sbn, popup = true) ?: return
         val text = pending.title + "\n" + pending.body
@@ -89,6 +90,7 @@ class FitNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         known.remove(sbn.key)
         recent.remove(sbn.key)
+        if (!Background.forwarding(this)) return
         // The session needs the sequence still mapped to send the band the
         // delete, so it is told before the mapping is dropped.
         Forwarder.get()?.removed(sbn.key)
@@ -134,11 +136,13 @@ class FitNotificationListener : NotificationListenerService() {
         known[key] ?: runCatching { activeNotifications?.firstOrNull { it.key == key } }.getOrNull()
 
     /** The notifications currently shown that would be forwarded, silently. */
-    private fun snapshot(): List<Forwarder.Pending> =
-        runCatching { activeNotifications?.toList().orEmpty() }
+    private fun snapshot(): List<Forwarder.Pending> {
+        if (!Background.forwarding(this)) return emptyList()
+        return runCatching { activeNotifications?.toList().orEmpty() }
             .getOrElse { known.values.toList() }
             .filter { shouldForward(it) }
             .mapNotNull { toPending(it, popup = false) }
+    }
 
     private fun toPending(sbn: StatusBarNotification, popup: Boolean): Forwarder.Pending? {
         val notification = sbn.notification ?: return null

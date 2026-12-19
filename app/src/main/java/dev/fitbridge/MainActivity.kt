@@ -5,8 +5,10 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -75,6 +77,8 @@ import dev.fitbridge.band.BandSession
 import dev.fitbridge.band.BandSessionHolder
 import dev.fitbridge.ble.BandScanner
 import dev.fitbridge.ble.BlePermissions
+import dev.fitbridge.notifications.Background
+import dev.fitbridge.notifications.BridgeService
 import dev.fitbridge.notifications.Forwarder
 import dev.fitbridge.session.BandLanguage
 import dev.fitbridge.session.MediaMessages
@@ -228,6 +232,11 @@ private fun FitBridgeApp() {
             notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
+    // The background mode keeps the bridge alive off-screen: the service is
+    // started here (it may only start from the foreground).
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (Background.enabled(context)) BridgeService.start(context)
+    }
     val pairedBand = remember(permissionsOk, session.bandAddress) { findPairedBand(context) }
     // Bands found by an explicit BLE scan, when none is bonded yet: the Fit 3
     // can be connected by address without pairing it in the system settings.
@@ -255,6 +264,11 @@ private fun FitBridgeApp() {
     }
     var onboardingDone by remember {
         mutableStateOf(onboardingPrefs.getBoolean(ONBOARDING_DONE, false))
+    }
+    // Reconnects to the band used last; only after onboarding chose it, so a
+    // fresh install cannot connect from a stale address.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (onboardingDone) session.reconnectLast()
     }
 
     if (!onboardingDone) {
@@ -1253,6 +1267,7 @@ private fun WatchFaceCard(session: BandSession) {
 
 @Composable
 private fun NotificationsCard(session: BandSession, canWrite: Boolean) {
+    val context = LocalContext.current
     SectionCard {
         SectionHeader("Уведомления")
         InfoRow("Переслано на часы", session.forwarded.toString())
@@ -1278,12 +1293,63 @@ private fun NotificationsCard(session: BandSession, canWrite: Boolean) {
                 session.setStatusNotification(it)
             },
         )
+        var forwarding by remember { mutableStateOf(Background.forwarding(context)) }
+        ToggleRow(
+            "Пересылать уведомления",
+            forwarding,
+            enabled = true,
+            onChange = {
+                forwarding = it
+                Background.setForwarding(context, it)
+            },
+        )
+        var backgroundMode by remember { mutableStateOf(Background.enabled(context)) }
+        ToggleRow(
+            "Фоновый режим (работа без открытого приложения)",
+            backgroundMode,
+            enabled = true,
+            onChange = {
+                backgroundMode = it
+                Background.setEnabled(context, it)
+            },
+        )
+        if (!batteryUnrestricted(context)) {
+            Text(
+                "Система может останавливать пересылку в фоне. Разрешите работу без " +
+                    "ограничений батареи.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { requestBatteryUnrestricted(context) },
+            ) { Text("Отключить оптимизацию батареи") }
+        }
         Text(
             "Чтобы пересылать уведомления, включите для FitBridge «Доступ к уведомлениям» " +
                 "в настройках Android.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+/** True when the system may not throttle the app (ignoring battery optimizations). */
+private fun batteryUnrestricted(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+    val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    return power.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+/** Asks the system to stop optimizing this app's battery use, with a settings fallback. */
+private fun requestBatteryUnrestricted(context: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    val direct = Intent(
+        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        Uri.parse("package:${context.packageName}"),
+    )
+    runCatching { context.startActivity(direct) }.onFailure {
+        runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
     }
 }
 

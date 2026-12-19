@@ -21,8 +21,8 @@ android {
         // Android 8.0+ so it runs on the Samsung J2 Core (Android 8.1, SDK 27).
         minSdk = 27
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.6.0"
+        versionCode = 8
+        versionName = "0.7.0"
     }
 
     signingConfigs {
