@@ -99,6 +99,29 @@ class BandSession(private val context: Context) {
     private var transport: BandTransport? = null
     private var healthSequence = 0
 
+    /**
+     * Bumped on every connect/disconnect: delayed work (setup sequence,
+     * periodic sync, settings refresh) belongs to the connection it was
+     * scheduled on and must not run into the next one.
+     */
+    private var connectionGeneration = 0
+
+    /** True until the band answers the capability request of this connection. */
+    private var awaitingCapability = false
+
+    /**
+     * Posts [block] with the transport unless the connection it was
+     * scheduled on has ended in the meantime.
+     */
+    private fun postForConnection(delayMs: Long, block: (BandTransport) -> Unit) {
+        val generation = connectionGeneration
+        handler.postDelayed({
+            if (generation != connectionGeneration) return@postDelayed
+            val t = transport ?: return@postDelayed
+            block(t)
+        }, delayMs)
+    }
+
     /** Choices from onboarding that apply on the next connect (clock style). */
     private val settingsPrefs = context.getSharedPreferences("fitbridge_settings", Context.MODE_PRIVATE)
 
@@ -204,7 +227,7 @@ class BandSession(private val context: Context) {
                 if (lastSent[pending.key] == text) return
                 t.send(Services.NOTIFICATION, NotificationCodec.deleteFromMobile(previous))
             }
-            sendNotification(t, pending, pending.popup)
+            if (!sendNotification(t, pending, pending.popup)) return
             forwarded++
             append("Уведомление отправлено: ${pending.appName}")
         }
@@ -220,14 +243,13 @@ class BandSession(private val context: Context) {
 
     /**
      * Sends one notification to the band and records its sequence, so a
-     * later update, dismissal or reply can refer to it.
+     * later update, dismissal or reply can refer to it. The mapping is only
+     * recorded when the message really left: a dropped frame must not make
+     * the band sequence look used.
      */
-    private fun sendNotification(t: BandTransport, pending: Forwarder.Pending, popup: Boolean) {
+    private fun sendNotification(t: BandTransport, pending: Forwarder.Pending, popup: Boolean): Boolean {
         val appId = appIdFor(pending.packageName)
         val sequence = nextSequence()
-        Forwarder.register(pending.key, sequence)
-        lastSent[pending.key] = pending.title + "\n" + pending.body
-        if (lastSent.size > SENT_MAX) lastSent.clear()
         val iconUrl = "APP_ICON_$appId"
         icon(iconUrl, pending.packageName)
         // Mono icons cannot be fetched back by url: they go inline as param 7.
@@ -242,7 +264,7 @@ class BandSession(private val context: Context) {
         } else {
             null
         }
-        t.send(
+        val sent = t.send(
             Services.NOTIFICATION,
             NotificationCodec.buildNotification(
                 appId,
@@ -261,6 +283,11 @@ class BandSession(private val context: Context) {
                 ),
             ),
         )
+        if (!sent) return false
+        Forwarder.register(pending.key, sequence)
+        lastSent[pending.key] = pending.title + "\n" + pending.body
+        if (lastSent.size > SENT_MAX) lastSent.clear()
+        return true
     }
 
     init {
@@ -289,6 +316,12 @@ class BandSession(private val context: Context) {
 
         /** A clear echoed by the band this soon after ours is not the user's. */
         const val CLEAR_ECHO_MS = 5_000L
+
+        /**
+         * After this long without an icon-format reply the notification
+         * resync runs anyway, so a silent band does not lose the mirror.
+         */
+        const val CAPABILITY_FALLBACK_MS = 5_000L
 
         /** Key of the last used notification sequence in the prefs file. */
         const val KEY_SEQUENCE = "sequence"
@@ -433,6 +466,7 @@ class BandSession(private val context: Context) {
 
     fun connect(address: String) {
         transport?.disconnect()
+        connectionGeneration++
         val t = BandTransport(context, listener)
         transport = t
         connected = false
@@ -462,6 +496,8 @@ class BandSession(private val context: Context) {
         iconChunker.reset()
         iconQueue.clear()
         iconGeneration++
+        connectionGeneration++
+        awaitingCapability = false
         transport?.disconnect()
         transport = null
         connected = false
@@ -542,9 +578,7 @@ class BandSession(private val context: Context) {
     }
 
     fun refreshSettings() {
-        handler.postDelayed({
-            transport?.send(Services.SETTINGS, BandMessages.fullSettingsRequest())
-        }, 600)
+        postForConnection(600) { t -> t.send(Services.SETTINGS, BandMessages.fullSettingsRequest()) }
     }
 
     /** Sends the band language (Settings id 1, param 4); no-op when disconnected. */
@@ -635,10 +669,16 @@ class BandSession(private val context: Context) {
         faceList = faceList?.map {
             it.copy(current = it.id == face.id && it.sampler == face.sampler)
         }
-        handler.postDelayed({
-            transport?.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
-            refreshFaceList()
-        }, 600)
+        postForConnection(600) { t ->
+            t.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
+            refreshFaceListOn(t)
+        }
+    }
+
+    /** Face list request on an explicit transport (used inside delayed work). */
+    private fun refreshFaceListOn(t: BandTransport) {
+        t.send(Services.WATCHFACE, byteArrayOf(0x01))
+        append("Запрос списка циферблатов")
     }
 
     private val listener = object : BandTransport.Listener {
@@ -650,9 +690,13 @@ class BandSession(private val context: Context) {
             reconnecting = false
             status = "Сессия готова (MTU $transportMtu)"
             refreshStatusNotification()
-            handler.postDelayed({
-                transport?.send(Services.OOBE, BandMessages.watchInfo())
-            }, 250)
+            // A fresh connection: the old link's icon transfer and mappings
+            // are meaningless now.
+            iconChunker.reset()
+            iconQueue.clear()
+            iconGeneration++
+            awaitingCapability = true
+            postForConnection(250) { t -> t.send(Services.OOBE, BandMessages.watchInfo()) }
         }
 
         override fun onPeer(peer: BandTransport.PeerInfo) {
@@ -703,11 +747,12 @@ class BandSession(private val context: Context) {
                     }
                     NotificationCodec.parseCapability(payload)?.let {
                         iconCapability = it
+                        awaitingCapability = false
                         append("Иконки часов: формат ${it.iconFormat}, размеры ${it.sizes}")
                         // Mirror the phone's notifications once the band can
                         // render their icons: a resync before this would post
                         // entries with a placeholder icon.
-                        handler.postDelayed({ resyncNotifications() }, 300)
+                        postForConnection(300) { resyncNotifications() }
                     }
                     NotificationCodec.parseAck(payload)?.let {
                         status = "Уведомление ${it.sequence}: ${if (it.accepted) "принято" else "отклонено"}"
@@ -752,6 +797,12 @@ class BandSession(private val context: Context) {
             // which clears the transport and cannot reach this callback.
             reconnecting = transport != null
             status = if (reconnecting) "Переподключение…" else "Отключено"
+            awaitingCapability = false
+            // In-flight icon transfer state belongs to the dead link; queued
+            // requests are re-asked by the band if still needed.
+            iconChunker.reset()
+            iconQueue.clear()
+            iconGeneration++
             refreshStatusNotification()
         }
     }
@@ -812,24 +863,50 @@ class BandSession(private val context: Context) {
     private fun onSetupComplete(t: BandTransport) {
         status = "Настройка завершена"
         t.send(Services.SETTINGS, BandMessages.batteryRequest())
-        handler.postDelayed({ syncNow() }, 400)
-        handler.postDelayed({ requestGoals() }, 700)
-        handler.postDelayed({
-            transport?.send(Services.NOTIFICATION, NotificationCodec.capabilityRequest())
-        }, 650)
-        handler.postDelayed({
-            transport?.send(Services.SETTINGS, BandMessages.fullSettingsRequest())
-            transport?.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
-        }, 900)
-        handler.postDelayed({ refreshFaceList() }, 1200)
-        handler.postDelayed({ refreshQuickMessages() }, 1500)
-        handler.postDelayed({ refreshMenuOrders() }, 1800)
-        repeat(10) { round ->
-            handler.postDelayed({ syncNow() }, 120_000L * (round + 1))
+        postForConnection(400) { it.send(Services.HEALTH, HealthMessages.hostProbe()) }
+        postForConnection(700) { requestGoalsOn(it) }
+        postForConnection(650) { it.send(Services.NOTIFICATION, NotificationCodec.capabilityRequest()) }
+        postForConnection(900) {
+            it.send(Services.SETTINGS, BandMessages.fullSettingsRequest())
+            it.send(Services.WATCHFACE, BandMessages.currentFaceRequest())
         }
-        handler.postDelayed({
-            transport?.send(Services.SETTINGS, BandMessages.batteryRequest())
-        }, 60_000)
+        postForConnection(1200) { refreshFaceListOn(it) }
+        postForConnection(1500) { it.send(SERVICE_QUICK_MESSAGES, byteArrayOf(0x00)) }
+        postForConnection(1800) { refreshMenuOrdersOn(it) }
+        // Periodic health sync for this connection only: ten rounds two
+        // minutes apart, then a final battery read. They stop with the link.
+        repeat(10) { round ->
+            postForConnection(120_000L * (round + 1)) { syncNowOn(it) }
+        }
+        postForConnection(60_000) { it.send(Services.SETTINGS, BandMessages.batteryRequest()) }
+        // Safety net: if the band never answers the capability request, the
+        // icon-format reply never schedules a resync, and notifications that
+        // arrived during the outage would stay unmirrored. Resync anyway,
+        // once per connection, after a delay that outlasts the normal path.
+        postForConnection(CAPABILITY_FALLBACK_MS) {
+            if (awaitingCapability) {
+                append("Нет ответа о формате иконок, восстановление уведомлений без него")
+                awaitingCapability = false
+                resyncNotifications()
+            }
+        }
+    }
+
+    private fun requestGoalsOn(t: BandTransport) {
+        t.send(Services.HEALTH, ActivityGoals.request())
+        append("Запрос целей активности")
+    }
+
+    private fun refreshMenuOrdersOn(t: BandTransport) {
+        t.send(SERVICE_WIDGETS, OrderCodecs.widgetsRequest())
+        t.send(SERVICE_QUICK_PANEL, OrderCodecs.quickPanelRequest())
+        t.send(SERVICE_APPS, OrderCodecs.appsRequest())
+    }
+
+    private fun syncNowOn(t: BandTransport) {
+        t.send(Services.HEALTH, HealthMessages.hostProbe())
+        healthSequence = (healthSequence + 1) and 0xFFFF
+        t.send(Services.HEALTH, HealthMessages.requestData(healthSequence))
     }
 
     private fun handleHealth(t: BandTransport, payload: ByteArray) {

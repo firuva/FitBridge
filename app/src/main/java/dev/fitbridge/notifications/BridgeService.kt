@@ -30,7 +30,9 @@ class BridgeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        showForegroundNotification()
+        // After a kill/restart with the option off there is nothing to keep
+        // alive: do not flash a notification for a service that stops at once.
+        if (Background.enabled(this)) showForegroundNotification()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -40,13 +42,18 @@ class BridgeService : Service() {
         }
         // Restarted by the system after a kill: drop a stale notification and
         // re-show ours, so the process comes back with a foreground service.
-        showForegroundNotification()
+        if (!showForegroundNotification()) return START_NOT_STICKY
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun showForegroundNotification() {
+    /**
+     * Posts the ongoing notification and enters the foreground state.
+     * Returns false when the system refused (e.g. a revoked permission or a
+     * forbidden start): the service then stops instead of crashing.
+     */
+    private fun showForegroundNotification(): Boolean {
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
@@ -72,10 +79,16 @@ class BridgeService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(ID, notification)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(ID, notification)
+            }
+            true
+        }.getOrElse {
+            stopSelf()
+            false
         }
     }
 

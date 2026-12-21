@@ -96,6 +96,17 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 `minSdk` = 27, чтобы APK ставился на J2 Core (Android 8.1).
 
+### Release
+
+Релизный APK подписывается ключом из `release.keystore` (параметры в `keystore.properties`, оба файла не в репозитории). Без них release собирается с debug-подписью и не ставится поверх релизной установки — перед публикацией убедитесь, что `keystore.properties` на месте.
+
+```bash
+./gradlew assembleRelease testDebugUnitTest
+# app/build/outputs/apk/release/app-release.apk
+```
+
+Версия задаётся в `app/build.gradle.kts` (`versionCode` увеличивается на каждый релиз, `versionName` = имя тега). Публикация: коммит в `main`, тег `vX.Y.Z`, затем GitHub Release с тем же тегом и APK во вложениях.
+
 ## Поиск часов без сопряжения
 
 Часы не обязательно сопрягать в настройках Android заранее. На вкладке «Главная» есть кнопка **«Найти часы»**: приложение сканирует BLE-рекламу, распознаёт Galaxy Fit 3 по имени (Fit3 / R390 / Galaxy Fit) и предлагает подключиться по адресу. Android может показать системный запрос сопряжения — подтвердите его (код на часах не вводится).
@@ -107,7 +118,9 @@ GATT-стек часто продолжает сообщать «подключ�
 - после 30 с тишины приложение посылает дешёвую пробу (запрос заряда);
 - если за 6 с ответа нет — соединение закрывается и переподключается автоматически (задержка 1 с, затем до 60 с);
 - после ответа на пробу следующая проверка откладывается до 5 минут;
-- рукопожатие, не завершившееся за 15 с, считается провалом и перезапускается.
+- рукопожатие, не завершившееся за 15 с, считается провалом и перезапускается;
+- если стек вообще не сообщил о подключении за 20 с (Bluetooth выключен, часы недоступны), попытка тоже считается провалом, а при выключенном Bluetooth переподключение ждёт его включения;
+- если часы не ответили о формате иконок за 5 с, зеркало уведомлений восстанавливается без него, чтобы уведомления, пришедшие во время обрыва, не потерялись.
 
 Статус в интерфейсе честный: «Подключено» показывается только для рабочей связи, отдельно видны «Подключение…» и «Переподключение…».
 
@@ -196,6 +209,17 @@ export JAVA_HOME=/path/to/jdk17
 
 `minSdk` is 27 so the APK installs on the J2 Core.
 
+### Release
+
+The release APK is signed with the key from `release.keystore` (settings in `keystore.properties`, both outside the repo). Without them the release build falls back to the debug signature and cannot be installed over a release install — make sure `keystore.properties` exists before publishing.
+
+```bash
+./gradlew assembleRelease testDebugUnitTest
+# app/build/outputs/apk/release/app-release.apk
+```
+
+The version lives in `app/build.gradle.kts` (`versionCode` is bumped for every release, `versionName` matches the tag name). Publishing: commit to `main`, tag `vX.Y.Z`, then a GitHub Release with the same tag and the APK attached.
+
 ## Finding the band without pairing
 
 The band does not have to be bonded in Android settings first. The Home tab has a **"Find band"** button: the app scans BLE advertisements, recognizes the Galaxy Fit 3 by name (Fit3 / R390 / Galaxy Fit) and offers to connect by address. Android may show the system pairing dialog — confirm it (no code is entered on the band).
@@ -207,7 +231,9 @@ The GATT stack often keeps reporting "connected" when the band is already out of
 - after 30 s of silence the app sends a cheap probe (battery request);
 - with no reply within 6 s the link is closed and reconnected automatically (1 s delay, then up to 60 s);
 - after an answered probe the next check is postponed to 5 minutes;
-- a handshake that does not finish within 15 s counts as a failure and restarts.
+- a handshake that does not finish within 15 s counts as a failure and restarts;
+- if the stack never reports the connection within 20 s (Bluetooth off, band unavailable) the attempt also counts as a failure, and with Bluetooth off the reconnect waits for it to come back;
+- if the band does not answer the icon-format request within 5 s, the notification mirror is restored without it so notifications received during an outage are not lost.
 
 The UI status is honest: "Connected" is shown only for a working link; "Connecting…" and "Reconnecting…" are separate.
 

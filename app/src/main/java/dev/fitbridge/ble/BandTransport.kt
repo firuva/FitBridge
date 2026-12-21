@@ -21,6 +21,11 @@ import java.util.UUID
  * Own implementation of the Galaxy Fit 3 transport: connects over BLE, finds
  * the Samsung Accessory service, performs the capability handshake and moves
  * framed messages in both directions.
+ *
+ * All state is touched on the main thread only: the GATT callbacks arrive on a
+ * binder thread, so they are posted to the main handler before they mutate
+ * anything. This serializes them with the watchdog, the handshake timeouts
+ * and the write queue drain that run there too.
  */
 class BandTransport(
     private val context: Context,
@@ -74,6 +79,16 @@ class BandTransport(
 
         /** A GATT connection that never reaches the handshake is useless. */
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
+
+        /**
+         * How long the stack may take to report the connection at all: the
+         * connectGatt callback can be lost (adapter off, band gone), and the
+         * handshake timeout only starts once it arrives.
+         */
+        private const val CONNECT_TIMEOUT_MS = 20_000L
+
+        /** Service discovery after the MTU step must also finish eventually. */
+        private const val DISCOVERY_TIMEOUT_MS = 15_000L
     }
 
     private val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -95,9 +110,9 @@ class BandTransport(
 
     // Reconnect state: deliberate disconnects clear the address.
     private var lastAddress: String? = null
-    private var reconnectAttempt = 0
+    private val reconnectPolicy = ReconnectPolicy()
     private var reconnectScheduled = false
-    private var generation = 0
+    private var reconnectToken = 0
 
     // Liveness is judged by traffic, not by the GATT state: the stack keeps
     // reporting "connected" long after the band is out of range.
@@ -107,23 +122,42 @@ class BandTransport(
 
     @SuppressLint("MissingPermission")
     fun connect(address: String) {
-        generation++
         lastAddress = address
         stopWatchdog()
-        val device: BluetoothDevice = manager.adapter.getRemoteDevice(address)
+        val adapter = manager.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            listener.onLog("Bluetooth выключен, переподключение позже")
+            scheduleReconnect()
+            return
+        }
+        val device: BluetoothDevice = runCatching { adapter.getRemoteDevice(address) }
+            .getOrElse {
+                listener.onLog("Неверный адрес часов $address")
+                scheduleReconnect()
+                return
+            }
         listener.onLog("Connecting to $address")
         // Tear the previous connection down completely: closing a GATT while
         // it is still connecting leaves its callbacks racing the new one.
         gatt?.disconnect()
         gatt?.close()
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        gatt = null
+        armConnectTimeout()
+        gatt = runCatching {
+            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        }.getOrElse {
+            listener.onLog("Не удалось начать подключение: ${it.message}")
+            scheduleReconnect()
+            return
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
-        generation++
         lastAddress = null
         reconnectScheduled = false
+        reconnectToken++
+        reconnectPolicy.reset()
         ready = false
         writeGeneration++
         writeInFlight = false
@@ -133,6 +167,21 @@ class BandTransport(
         gatt?.disconnect()
         gatt?.close()
         gatt = null
+    }
+
+    /**
+     * The stack may never report the connection: without this the session
+     * would wait forever instead of reconnecting with backoff.
+     */
+    private fun armConnectTimeout() {
+        handshakeToken++
+        val token = handshakeToken
+        handler.postDelayed({
+            if (token == handshakeToken && gatt != null && !ready) {
+                listener.onLog("Подключение не завершилось, переподключение")
+                dropLink()
+            }
+        }, CONNECT_TIMEOUT_MS)
     }
 
     /** Runs [watchdog] every [WATCHDOG_TICK_MS] and acts on its verdict. */
@@ -192,27 +241,30 @@ class BandTransport(
         scheduleReconnect()
     }
 
-    /** Exponential backoff, capped at 60 s: 1, 2, 4, 8, 16, 32, 60… */
-    @SuppressLint("MissingPermission")
+    /** Exponential backoff (see [ReconnectPolicy]), cancelled by [disconnect]. */
     private fun scheduleReconnect() {
         val address = lastAddress ?: return
         if (reconnectScheduled) return
         reconnectScheduled = true
-        val delay = 1000L shl minOf(reconnectAttempt, 6)
-        val capped = minOf(delay, 60_000L)
-        reconnectAttempt++
+        val capped = reconnectPolicy.nextDelayMs()
+        val token = ++reconnectToken
         listener.onLog("Reconnecting in ${capped / 1000}s")
         handler.postDelayed({
+            if (token != reconnectToken) return@postDelayed
             reconnectScheduled = false
             if (lastAddress == address) connect(address)
         }, capped)
     }
 
-    /** Sends a message, fragmenting it when it does not fit in one write. */
-    fun send(service: Int, message: ByteArray) {
+    /**
+     * Sends a message, fragmenting it when it does not fit in one write.
+     * Returns false when the link is not ready and the message was dropped,
+     * so the caller does not record state for a message the band never saw.
+     */
+    fun send(service: Int, message: ByteArray): Boolean {
         if (!ready) {
             listener.onLog("Not ready, dropping message for service $service")
-            return
+            return false
         }
         // Real traffic restarts the short detection window: the link is in
         // active use, so silence is suspicious again.
@@ -220,7 +272,7 @@ class BandTransport(
         val frames = runCatching { SapFraming.fragment(service, message, transportMtu) }
             .getOrElse {
                 listener.onLog("Cannot frame message for service $service: ${it.message}")
-                return
+                return false
             }
         android.util.Log.i(
             TAG,
@@ -230,99 +282,34 @@ class BandTransport(
             frames.forEach { writeQueue.add(it) }
         }
         handler.post { drainQueue() }
+        return true
+    }
+
+    /** Posts a GATT callback onto the main thread, where all state lives. */
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else handler.post(block)
     }
 
     private val callback = object : BluetoothGattCallback() {
-        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (g !== gatt) return // stale callback from a previous connection
-            if (newState == BluetoothGatt.STATE_CONNECTED) {
-                listener.onLog("Connected, requesting MTU")
-                g.requestMtu(517)
-                // A connection that never completes the handshake is dead
-                // even though the stack reports it as connected.
-                handshakeToken++
-                val token = handshakeToken
-                handler.postDelayed({
-                    if (token == handshakeToken && g === gatt && !ready) {
-                        listener.onLog("Рукопожатие не завершилось, переподключение")
-                        dropLink()
-                    }
-                }, HANDSHAKE_TIMEOUT_MS)
-            } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
-                handshakeToken++
-                ready = false
-                stopWatchdog()
-                // Frames queued for the dead link must not leak into the next
-                // connection: their session state (acks, sequences) is gone.
-                writeInFlight = false
-                writeGeneration++
-                writeQueue.clear()
-                incomingService = -1
-                incoming = mutableListOf()
-                listener.onDisconnected()
-                scheduleReconnect()
-            }
+            onMain { handleConnectionStateChange(g, newState) }
         }
 
-        @SuppressLint("MissingPermission")
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (g !== gatt) return
-            listener.onLog("MTU changed: $mtu (status $status)")
-            if (status == BluetoothGatt.GATT_SUCCESS && mtu < MIN_ATT_MTU) {
-                // Too small for the 105-byte capability frame: give up cleanly
-                // so the reconnect logic starts over instead of a dead link.
-                listener.onLog("ATT MTU too small ($mtu < $MIN_ATT_MTU), disconnecting")
-                g.disconnect()
-                return
-            }
-            g.discoverServices()
+            onMain { handleMtuChanged(g, mtu, status) }
         }
 
-        @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (g !== gatt) return
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                listener.onLog("Service discovery failed: $status")
-                return
-            }
-            val service = g.getService(SERVICE)
-            if (service == null) {
-                listener.onLog("Samsung Accessory service 1A1A not found")
-                return
-            }
-            writeChar = service.getCharacteristic(WRITE)
-            val notify = service.getCharacteristic(NOTIFY)
-            if (writeChar == null || notify == null) {
-                listener.onLog("Required characteristics missing")
-                return
-            }
-            acknowledgedWrites = writeChar!!.properties and
-                BluetoothGattCharacteristic.PROPERTY_WRITE != 0
-            g.setCharacteristicNotification(notify, true)
-            val descriptor = notify.getDescriptor(CCCD)
-            if (descriptor != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    run {
-                        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        g.writeDescriptor(descriptor)
-                    }
-                }
-            }
-            listener.onLog("Subscribed to notifications, waiting for capability request")
+            onMain { handleServicesDiscovered(g, status) }
         }
 
-        @SuppressLint("MissingPermission")
         override fun onCharacteristicChanged(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
             if (g !== gatt) return
-            handleIncoming(value)
+            onMain { handleIncoming(value) }
         }
 
         @Suppress("DEPRECATION")
@@ -333,7 +320,7 @@ class BandTransport(
             if (g !== gatt) return
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: return
-            handleIncoming(value)
+            onMain { handleIncoming(value) }
         }
 
         override fun onCharacteristicWrite(
@@ -341,18 +328,119 @@ class BandTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            // A late callback from a write that already timed out must not
-            // release the next queued write: only the latest write counts.
-            if (g !== gatt || !writeInFlight) return
-            writeInFlight = false
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                listener.onLog("Write status $status")
-            }
-            // Acknowledged writes advance on the ack; unacknowledged ones need
-            // a fixed pace so the band is not flooded.
-            val delay = if (acknowledgedWrites) 0L else WRITE_INTERVAL_MS
-            handler.postDelayed({ drainQueue() }, delay)
+            onMain { handleWriteResult(g, status) }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleConnectionStateChange(g: BluetoothGatt, newState: Int) {
+        if (g !== gatt) return // stale callback from a previous connection
+        if (newState == BluetoothGatt.STATE_CONNECTED) {
+            listener.onLog("Connected, requesting MTU")
+            runCatching { g.requestMtu(517) }
+            // A connection that never completes the handshake is dead
+            // even though the stack reports it as connected.
+            handshakeToken++
+            val token = handshakeToken
+            handler.postDelayed({
+                if (token == handshakeToken && g === gatt && !ready) {
+                    listener.onLog("Рукопожатие не завершилось, переподключение")
+                    dropLink()
+                }
+            }, HANDSHAKE_TIMEOUT_MS)
+        } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+            handshakeToken++
+            ready = false
+            stopWatchdog()
+            // Frames queued for the dead link must not leak into the next
+            // connection: their session state (acks, sequences) is gone.
+            writeInFlight = false
+            writeGeneration++
+            writeQueue.clear()
+            incomingService = -1
+            incoming = mutableListOf()
+            listener.onDisconnected()
+            scheduleReconnect()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+        if (g !== gatt) return
+        listener.onLog("MTU changed: $mtu (status $status)")
+        if (status == BluetoothGatt.GATT_SUCCESS && mtu < MIN_ATT_MTU) {
+            // Too small for the 105-byte capability frame: give up cleanly
+            // so the reconnect logic starts over instead of a dead link.
+            listener.onLog("ATT MTU too small ($mtu < $MIN_ATT_MTU), disconnecting")
+            runCatching { g.disconnect() }
+            return
+        }
+        if (runCatching { g.discoverServices() }.getOrDefault(false)) {
+            handshakeToken++
+            val token = handshakeToken
+            handler.postDelayed({
+                if (token == handshakeToken && g === gatt && !ready) {
+                    listener.onLog("Обнаружение услуг не завершилось, переподключение")
+                    dropLink()
+                }
+            }, DISCOVERY_TIMEOUT_MS)
+        } else {
+            listener.onLog("Не удалось запустить обнаружение услуг, переподключение")
+            dropLink()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun handleServicesDiscovered(g: BluetoothGatt, status: Int) {
+        if (g !== gatt) return
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            listener.onLog("Service discovery failed: $status")
+            dropLink()
+            return
+        }
+        val service = g.getService(SERVICE)
+        if (service == null) {
+            listener.onLog("Samsung Accessory service 1A1A not found")
+            dropLink()
+            return
+        }
+        writeChar = service.getCharacteristic(WRITE)
+        val notify = service.getCharacteristic(NOTIFY)
+        if (writeChar == null || notify == null) {
+            listener.onLog("Required characteristics missing")
+            dropLink()
+            return
+        }
+        acknowledgedWrites = writeChar!!.properties and
+            BluetoothGattCharacteristic.PROPERTY_WRITE != 0
+        g.setCharacteristicNotification(notify, true)
+        val descriptor = notify.getDescriptor(CCCD)
+        if (descriptor != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    g.writeDescriptor(descriptor)
+                }
+            }
+        }
+        listener.onLog("Subscribed to notifications, waiting for capability request")
+    }
+
+    private fun handleWriteResult(g: BluetoothGatt, status: Int) {
+        // A late callback from a write that already timed out must not
+        // release the next queued write: only the latest write counts.
+        if (g !== gatt || !writeInFlight) return
+        writeInFlight = false
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            listener.onLog("Write status $status")
+        }
+        // Acknowledged writes advance on the ack; unacknowledged ones need
+        // a fixed pace so the band is not flooded.
+        val delay = if (acknowledgedWrites) 0L else WRITE_INTERVAL_MS
+        handler.postDelayed({ drainQueue() }, delay)
     }
 
     /**
@@ -406,7 +494,7 @@ class BandTransport(
                 handler.post { drainQueue() }
                 ready = true
                 handshakeToken++
-                reconnectAttempt = 0
+                reconnectPolicy.reset()
                 // The handshake proves the link is alive: start the watchdog
                 // that detects a silent link later.
                 startWatchdog()
@@ -479,8 +567,9 @@ class BandTransport(
             } else {
                 BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             }
-            g.writeCharacteristic(characteristic, frame, writeType) ==
-                BluetoothStatusCodes.SUCCESS
+            runCatching {
+                g.writeCharacteristic(characteristic, frame, writeType)
+            }.getOrDefault(BluetoothGatt.GATT_FAILURE) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             run {
@@ -492,7 +581,7 @@ class BandTransport(
                     BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 }
                 characteristic.value = frame
-                g.writeCharacteristic(characteristic)
+                runCatching { g.writeCharacteristic(characteristic) }.getOrDefault(false)
             }
         }
         if (!ok) {
