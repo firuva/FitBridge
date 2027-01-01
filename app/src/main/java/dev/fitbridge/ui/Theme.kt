@@ -20,7 +20,7 @@ import androidx.compose.ui.unit.sp
  * for actions, teal for telemetry, amber for warnings and a soft paper
  * background so long lists of cards stay readable on small screens.
  */
-private val BrandBlue = Color(0xFF1F6FEB)
+private val BrandBlue = Color(0xFF2259C7)
 private val BrandBlueDark = Color(0xFF0A2A5E)
 
 private fun lightScheme() = lightColorScheme(
@@ -28,7 +28,7 @@ private fun lightScheme() = lightColorScheme(
     onPrimary = Color.White,
     primaryContainer = Color(0xFFDCE7FF),
     onPrimaryContainer = BrandBlueDark,
-    secondary = Color(0xFF0E9488),
+    secondary = Color(0xFF08766E),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFCFF5F0),
     onSecondaryContainer = Color(0xFF06302C),
@@ -36,7 +36,7 @@ private fun lightScheme() = lightColorScheme(
     onTertiary = Color.White,
     tertiaryContainer = Color(0xFFFFE7D1),
     onTertiaryContainer = Color(0xFF3D1F05),
-    background = Color(0xFFF5F7FB),
+    background = Color(0xFFF1F5FC),
     onBackground = Color(0xFF111826),
     surface = Color.White,
     onSurface = Color(0xFF111826),
@@ -66,9 +66,9 @@ private fun darkScheme() = darkColorScheme(
     onTertiary = Color(0xFF462100),
     tertiaryContainer = Color(0xFF63380D),
     onTertiaryContainer = Color(0xFFFFE7D1),
-    background = Color(0xFF0E1116),
+    background = Color(0xFF0C1320),
     onBackground = Color(0xFFE6EAF0),
-    surface = Color(0xFF161B22),
+    surface = Color(0xFF151F30),
     onSurface = Color(0xFFE6EAF0),
     surfaceVariant = Color(0xFF222A33),
     onSurfaceVariant = Color(0xFFA3ADBA),
@@ -184,6 +184,9 @@ fun FitBridgeTheme(
         colorScheme = if (darkTheme) darkScheme() else lightScheme(),
         shapes = AppShapes,
         typography = AppTypography,
-        content = content,
+        content = {
+            content()
+            dev.fitbridge.UpdateBanner()
+        },
     )
 }
