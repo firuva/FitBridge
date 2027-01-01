@@ -32,6 +32,7 @@ class BandScanner(private val context: Context) {
     private var scanning = false
     private var scanner: BluetoothLeScanner? = null
     private var callback: ScanCallback? = null
+    private var timeout: Runnable? = null
     private var onFinished: (() -> Unit)? = null
 
     /** Names the Fit 3 advertises, including the generic fallback. */
@@ -56,10 +57,11 @@ class BandScanner(private val context: Context) {
     ) {
         if (scanning) return
         val adapter = manager.adapter ?: run { onError(-1); onFinished(); return }
-        val leScanner = adapter.bluetoothLeScanner ?: run { onError(-1); onFinished(); return }
+        val leScanner = runCatching { adapter.bluetoothLeScanner }.getOrNull() ?: run { onError(-1); onFinished(); return }
         val seen = mutableSetOf<String>()
         val scanCallback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (callback !== this) return
                 val device = result.device
                 val name = result.scanRecord?.deviceName
                     ?: runCatching { device.name }.getOrNull()
@@ -73,24 +75,25 @@ class BandScanner(private val context: Context) {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                onError(errorCode)
-                finish()
+                if (callback !== this) return
+                try { onError(errorCode) } finally { if (callback === this) finish() }
             }
         }
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
-        val started = runCatching { leScanner.startScan(null, settings, scanCallback) }
-        if (started.isFailure) {
-            onError(-1)
-            onFinished()
-            return
-        }
         scanning = true
         scanner = leScanner
         callback = scanCallback
         this.onFinished = onFinished
-        handler.postDelayed({ if (scanning) finish() }, durationMs)
+        val timer = Runnable { if (callback === scanCallback) finish() }
+        timeout = timer
+        handler.postDelayed(timer, durationMs)
+        try {
+            leScanner.startScan(null, settings, scanCallback)
+        } catch (_: RuntimeException) {
+            if (callback === scanCallback) scanCallback.onScanFailed(-1)
+        }
     }
 
     /** Stops an ongoing scan early; [onFinished] runs once. */
@@ -101,6 +104,8 @@ class BandScanner(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun finish() {
         if (!scanning && callback == null) return
+        timeout?.let { handler.removeCallbacks(it) }
+        timeout = null
         scanning = false
         val activeScanner = scanner
         val activeCallback = callback
