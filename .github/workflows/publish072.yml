@@ -6,6 +6,7 @@ permissions:
   contents: write
 jobs:
   release:
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - name: Verify signed artifact and publish
@@ -16,3 +17,4 @@ jobs:
           curl -fSL --retry 3 'https://osantix.141-133-186-26.sslip.io/fitbridge-1dc0673189c9b9c8f913527d13ad8d8cf8c7a522c6a23155e2da5f68c4c83044.apk' -o app-release.apk
           echo '1dc0673189c9b9c8f913527d13ad8d8cf8c7a522c6a23155e2da5f68c4c83044  app-release.apk' | sha256sum -c -
           gh release create v0.7.2 app-release.apk --repo firuva/FitBridge --target 1b9e97a1f3b176dc253dfdbaddb0e571e336935f --title 'FitBridge 0.7.2' --notes 'Смена подписи: при переходе с 0.7.1 сохраните важные данные до удаления старой версии. Потребуется заново настроить приложение. Добавлены проверка обновлений через GitHub и проверка подписи APK, обновлены цвета, исправлен повторный поиск браслета. SHA-256: 1dc0673189c9b9c8f913527d13ad8d8cf8c7a522c6a23155e2da5f68c4c83044.'
+
